@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+cache.db*
+test_cache.db*
+.env
