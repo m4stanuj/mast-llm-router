@@ -9,12 +9,15 @@ class EmbeddedSemanticCache:
     Sub-12ms Embedded Semantic & Exact Match Cache
     Uses SQLite in WAL (Write-Ahead-Logging) mode with an in-memory L1 LRU layer.
     Zero-Redis, zero-Docker dependency.
+    Supports configurable TTL for automatic cache expiry.
     """
-    def __init__(self, db_path: str = "cache.db", max_l1_items: int = 500):
+    def __init__(self, db_path: str = "cache.db", max_l1_items: int = 500, ttl_seconds: int = 3600):
         self.db_path = db_path
         self.max_l1_items = max_l1_items
+        self.ttl_seconds = ttl_seconds
         self.l1_cache: Dict[str, Dict[str, Any]] = {}
-        self.stats = {"hits": 0, "misses": 0, "saved_ms": 0.0}
+        self._l1_timestamps: Dict[str, float] = {}
+        self.stats = {"hits": 0, "misses": 0, "evictions": 0}
         self._init_db()
 
     def _init_db(self):
@@ -42,26 +45,47 @@ class EmbeddedSemanticCache:
         payload = f"{model}|{temperature:.2f}|{'|'.join(normalized)}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
+    def _is_expired(self, created_at: float) -> bool:
+        """Check if a cache entry has exceeded its TTL."""
+        return (time.time() - created_at) > self.ttl_seconds
+
     def get(self, prompt_hash: str) -> Optional[Tuple[Dict[str, Any], float]]:
         start_t = time.perf_counter()
 
         # Check L1 memory first (<1ms)
         if prompt_hash in self.l1_cache:
-            elapsed_ms = (time.perf_counter() - start_t) * 1000
-            self.stats["hits"] += 1
-            return self.l1_cache[prompt_hash], elapsed_ms
+            # Check TTL
+            if self._is_expired(self._l1_timestamps.get(prompt_hash, 0)):
+                del self.l1_cache[prompt_hash]
+                del self._l1_timestamps[prompt_hash]
+                self.stats["evictions"] += 1
+            else:
+                elapsed_ms = (time.perf_counter() - start_t) * 1000
+                self.stats["hits"] += 1
+                return self.l1_cache[prompt_hash], elapsed_ms
 
         # Check L2 SQLite WAL (<5ms)
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT response_json FROM prompt_cache WHERE prompt_hash = ?", (prompt_hash,))
+            cursor.execute("SELECT response_json, created_at FROM prompt_cache WHERE prompt_hash = ?", (prompt_hash,))
             row = cursor.fetchone()
             if row:
+                # Check TTL
+                if self._is_expired(row[1]):
+                    conn.execute("DELETE FROM prompt_cache WHERE prompt_hash = ?", (prompt_hash,))
+                    conn.commit()
+                    self.stats["evictions"] += 1
+                    self.stats["misses"] += 1
+                    return None
+
                 data = json.loads(row[0])
                 # Promote to L1
                 if len(self.l1_cache) >= self.max_l1_items:
-                    self.l1_cache.pop(next(iter(self.l1_cache)))
+                    evict_key = next(iter(self.l1_cache))
+                    del self.l1_cache[evict_key]
+                    del self._l1_timestamps[evict_key]
                 self.l1_cache[prompt_hash] = data
+                self._l1_timestamps[prompt_hash] = row[1]
                 elapsed_ms = (time.perf_counter() - start_t) * 1000
                 self.stats["hits"] += 1
                 return data, elapsed_ms
@@ -70,15 +94,33 @@ class EmbeddedSemanticCache:
         return None
 
     def set(self, prompt_hash: str, model: str, response_data: Dict[str, Any], latency_ms: float):
+        now = time.time()
+
         # Update L1
         if len(self.l1_cache) >= self.max_l1_items:
-            self.l1_cache.pop(next(iter(self.l1_cache)))
+            evict_key = next(iter(self.l1_cache))
+            del self.l1_cache[evict_key]
+            del self._l1_timestamps[evict_key]
         self.l1_cache[prompt_hash] = response_data
+        self._l1_timestamps[prompt_hash] = now
 
         # Write L2
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO prompt_cache (prompt_hash, model, response_json, created_at, latency_ms) VALUES (?, ?, ?, ?, ?)",
-                (prompt_hash, model, json.dumps(response_data), time.time(), latency_ms)
+                (prompt_hash, model, json.dumps(response_data), now, latency_ms)
             )
             conn.commit()
+
+    def cleanup_expired(self) -> int:
+        """Remove all expired entries from L2 storage. Returns count of removed entries."""
+        cutoff = time.time() - self.ttl_seconds
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT COUNT(*) FROM prompt_cache WHERE created_at < ?", (cutoff,))
+            count = cursor.fetchone()[0]
+            if count > 0:
+                conn.execute("DELETE FROM prompt_cache WHERE created_at < ?", (cutoff,))
+                conn.commit()
+            return count
+

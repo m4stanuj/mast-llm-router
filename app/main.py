@@ -1,35 +1,64 @@
 import os
 import time
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 import httpx
 from .cache import EmbeddedSemanticCache
 from .router import LLMRouter
 
+# Module-level state
+cache = EmbeddedSemanticCache(db_path=os.path.join(os.path.dirname(__file__), "..", "cache.db"))
+router = LLMRouter()
+http_client: httpx.AsyncClient = None
+_start_time: float = 0.0
+_request_count: int = 0
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Modern lifespan handler (replaces deprecated on_event)."""
+    global http_client, _start_time
+    http_client = httpx.AsyncClient()
+    _start_time = time.time()
+    yield
+    await http_client.aclose()
+
 app = FastAPI(
     title="mast-llm-router",
     description="Task-Aware Free-Tier & Local LLM Router with Sub-12ms Embedded Caching",
-    version="0.1.0"
+    version="0.1.0",
+    lifespan=lifespan
 )
-
-cache = EmbeddedSemanticCache(db_path=os.path.join(os.path.dirname(__file__), "..", "cache.db"))
-router = LLMRouter()
-http_client = httpx.AsyncClient()
-
-@app.on_event("shutdown")
-async def shutdown_event():
-    await http_client.aclose()
 
 @app.get("/health")
 def health_check():
+    uptime_seconds = round(time.time() - _start_time, 1) if _start_time else 0
     return {
         "status": "healthy",
         "service": "mast-llm-router",
+        "version": "0.1.0",
+        "uptime_seconds": uptime_seconds,
+        "total_requests": _request_count,
         "cache_stats": cache.stats,
         "providers": [
             {"name": p.name, "available": p.is_available, "priority": p.priority}
             for p in router.providers
         ]
+    }
+
+@app.get("/v1/cache/stats")
+def cache_stats():
+    """Dedicated cache monitoring endpoint."""
+    total = cache.stats["hits"] + cache.stats["misses"]
+    hit_rate = round((cache.stats["hits"] / total * 100), 1) if total > 0 else 0.0
+    return {
+        "hits": cache.stats["hits"],
+        "misses": cache.stats["misses"],
+        "total_lookups": total,
+        "hit_rate_percent": hit_rate,
+        "l1_cache_size": len(cache.l1_cache),
+        "max_l1_items": cache.max_l1_items,
+        "cache_ttl_seconds": cache.ttl_seconds
     }
 
 @app.get("/v1/models")
@@ -47,6 +76,9 @@ def list_models():
 
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
+    global _request_count
+    _request_count += 1
+
     payload = await request.json()
     messages = payload.get("messages", [])
     model = payload.get("model", "auto")

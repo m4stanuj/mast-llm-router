@@ -6,6 +6,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-green.svg)](https://fastapi.tiangolo.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![CI](https://github.com/m4stanuj/mast-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/m4stanuj/mast-llm-router/actions)
 
 ---
 
@@ -18,15 +19,57 @@ Building autonomous multi-agent swarms (CrewAI, LangGraph, AutoGen) drains your 
 ---
 
 ## 🚀 The Solution: `mast-llm-router`
-`mast-llm-router` is a zero-infra drop-in OpenAI-compatible proxy (`http://localhost:8000/v1`) designed specifically for solo builders and indie hackers:
+`mast-llm-router` is a zero-infra drop-in OpenAI-compatible proxy (`http://localhost:8000/v1`) designed specifically for solo builders and indie hackers.
 
-* ⚡ **Sub-12ms Embedded Cache:** Zero-Redis architecture using SQLite WAL-mode + in-memory L1 cache. Duplicate prompts return in `< 1ms` at **\$0.00 cost**.
-* 🔄 **Zero-Downtime Waterfall Failover:**
-  1. **Tier 1:** Groq (Llama 3.3 70B — ultra fast, free quota)
-  2. **Tier 2:** Google Gemini 1.5/2.0 Flash (massive context, generous free RPM)
-  3. **Tier 3:** DeepSeek (cheap reasoning fallback)
-  4. **Tier 4:** Ollama (localhost offline fail-safe)
-* 🛡️ **Instant 429 Bypass:** When a provider is rate-limited, the router dynamically routes the turn to the next available model with zero dropped tokens.
+---
+
+## 🏗️ Architecture
+
+```
+                    ┌──────────────────────┐
+                    │  Your App / Agent    │
+                    │  (OpenAI SDK)        │
+                    └──────────┬───────────┘
+                               │ POST /v1/chat/completions
+                    ┌──────────▼───────────┐
+                    │   mast-llm-router    │
+                    │   FastAPI Gateway    │
+                    ├──────────────────────┤
+                    │  ┌────────────────┐  │
+                    │  │  L1: In-Memory │──│── Hit? → Return (<1ms, $0.00)
+                    │  │  LRU Cache     │  │
+                    │  └───────┬────────┘  │
+                    │  ┌───────▼────────┐  │
+                    │  │  L2: SQLite    │──│── Hit? → Return (<5ms, $0.00)
+                    │  │  WAL-Mode DB   │  │
+                    │  └───────┬────────┘  │
+                    │          │ Miss       │
+                    │  ┌───────▼────────┐  │
+                    │  │  Waterfall     │  │
+                    │  │  Failover      │  │
+                    │  └───────┬────────┘  │
+                    └──────────┼───────────┘
+          ┌────────────┬───────┼───────┬────────────┐
+          ▼            ▼       ▼       ▼            ▼
+    ┌──────────┐ ┌──────────┐ ┌────────┐ ┌──────────┐
+    │  Groq    │ │  Gemini  │ │DeepSeek│ │  Ollama  │
+    │  (P1)    │ │  Flash   │ │  (P3)  │ │ (Local)  │
+    │  Free    │ │  (P2)    │ │  Cheap │ │ Offline  │
+    └──────────┘ └──────────┘ └────────┘ └──────────┘
+```
+
+---
+
+## ✨ Features
+
+| Feature | Description |
+|:---|:---|
+| ⚡ **Sub-12ms Cache** | SQLite WAL + in-memory L1. Duplicate prompts return in <1ms at $0.00 cost. |
+| 🔄 **Waterfall Failover** | Groq → Gemini → DeepSeek → Ollama. Auto-bypasses 429s with zero drops. |
+| ⏰ **Cache TTL** | Configurable expiry (default 1 hour) prevents stale responses. |
+| 📊 **Monitoring** | `/health` (uptime, request count) + `/v1/cache/stats` (hit rate, evictions). |
+| 🌱 **Auto .env Loading** | Drop a `.env` file — API keys are loaded automatically on startup. |
+| 🛡️ **OpenAI Compatible** | Drop-in replacement — just change `base_url` to `localhost:8000`. |
 
 ---
 
@@ -49,7 +92,7 @@ Building autonomous multi-agent swarms (CrewAI, LangGraph, AutoGen) drains your 
 ```bash
 git clone https://github.com/m4stanuj/mast-llm-router.git
 cd mast-llm-router
-pip install fastapi uvicorn httpx
+pip install -r requirements.txt
 ```
 
 ### 2. Configure Environment (Optional)
@@ -82,6 +125,23 @@ response = client.chat.completions.create(
 )
 print(response.choices[0].message.content)
 ```
+
+---
+
+## 📡 API Reference
+
+| Endpoint | Method | Description |
+|:---|:---|:---|
+| `/v1/chat/completions` | POST | OpenAI-compatible chat completion with auto-routing |
+| `/v1/models` | GET | List available models across all providers |
+| `/v1/cache/stats` | GET | Cache hit rate, evictions, L1 size, TTL config |
+| `/health` | GET | Service health, uptime, request count, provider status |
+
+---
+
+## 🤝 Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and guidelines.
 
 ---
 

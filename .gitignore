@@ -2,4 +2,6 @@ __pycache__/
 *.pyc
 cache.db*
 test_cache.db*
+test_ttl.db*
 .env
+
