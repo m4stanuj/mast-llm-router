@@ -27,7 +27,8 @@ Free-tier and local LLM router with optional in-memory caching
 Waterfall Chain: Groq -> Gemini -> DeepSeek -> Ollama
 Endpoints:
   POST /v1/chat/completions   (OpenAI-compatible)
-  GET  /v1/models             (Available models)
+  GET  /v1/models             (Configured model IDs)
+  GET  /v1/providers          (Configuration and cooldown status)
   GET  /v1/cache/stats         (Cache monitoring)
   GET  /health                (Process liveness)
 Serving on: http://127.0.0.1:8000

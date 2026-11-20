@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -37,7 +38,10 @@ class RouterTests(unittest.TestCase):
         env = patch.dict(os.environ, {"ROUTER_API_KEY": "test-router-key", "GROQ_API_KEY": "test-groq-key"})
         env.start()
         self.addCleanup(env.stop)
-        for name in ("ROUTER_CACHE_ENABLED", "GEMINI_API_KEY", "DEEPSEEK_API_KEY", "OLLAMA_HOST"):
+        for name in (
+            "ROUTER_CACHE_ENABLED", "GEMINI_API_KEY", "DEEPSEEK_API_KEY",
+            "OLLAMA_HOST", "OLLAMA_MODEL", "GROQ_MODEL", "GEMINI_MODEL", "DEEPSEEK_MODEL",
+        ):
             os.environ.pop(name, None)
 
     @contextmanager
@@ -57,6 +61,7 @@ class RouterTests(unittest.TestCase):
                 ("POST", CHAT_PATH),
                 ("GET", "/v1/models"),
                 ("GET", "/v1/cache/stats"),
+                ("GET", "/v1/providers"),
             ):
                 with self.subTest(path=path):
                     self.assertEqual(client.request(method, path, headers=ROUTER_HEADERS).status_code, 503)
@@ -69,6 +74,7 @@ class RouterTests(unittest.TestCase):
                 ("POST", CHAT_PATH),
                 ("GET", "/v1/models"),
                 ("GET", "/v1/cache/stats"),
+                ("GET", "/v1/providers"),
             ):
                 for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic test-router-key"}):
                     with self.subTest(path=path, headers=headers):
@@ -201,6 +207,47 @@ class RouterTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 503)
 
         self.assertEqual([request.url.host for request in calls], ["localhost"])
+
+    def test_model_discovery_lists_configured_routes_and_hides_keys(self) -> None:
+        os.environ["GROQ_MODEL"] = "fixture-model"
+        with self.router_client(self.unexpected_provider_call) as client:
+            models = client.get("/v1/models", headers=ROUTER_HEADERS).json()["data"]
+            self.assertEqual([model["id"] for model in models], ["auto", "groq/fixture-model", "ollama/llama3.2"])
+            response = client.get("/v1/providers", headers=ROUTER_HEADERS)
+            status = {item["name"]: item for item in response.json()["providers"]}
+            self.assertTrue(status["groq"]["configured"])
+            self.assertFalse(status["gemini"]["configured"])
+            self.assertNotIn("test-groq-key", response.text)
+
+    def test_qualified_model_uses_only_its_provider(self) -> None:
+        os.environ["GEMINI_API_KEY"] = "test-gemini-key"
+        calls = []
+
+        def provider(request: httpx.Request) -> httpx.Response:
+            calls.append((request.url.host, json.loads(request.content)["model"]))
+            return httpx.Response(429)
+
+        with self.router_client(provider) as client:
+            payload = {**PAYLOAD, "model": "gemini/fixture-model"}
+            response = client.post(CHAT_PATH, headers=ROUTER_HEADERS, json=payload)
+            self.assertEqual(response.status_code, 503)
+            status = client.get("/v1/providers", headers=ROUTER_HEADERS).json()["providers"]
+            self.assertGreater(next(item for item in status if item["name"] == "gemini")["retry_in_seconds"], 0)
+
+        self.assertEqual(calls, [("generativelanguage.googleapis.com", "fixture-model")])
+
+    def test_ollama_host_is_used_as_address(self) -> None:
+        os.environ["OLLAMA_HOST"] = "127.0.0.1:11435"
+
+        def provider(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(str(request.url), "http://127.0.0.1:11435/v1/chat/completions")
+            self.assertEqual(request.headers["Authorization"], "Bearer ollama")
+            self.assertEqual(json.loads(request.content)["model"], "library/fixture:latest")
+            return completion()
+
+        with self.router_client(provider) as client:
+            payload = {**PAYLOAD, "model": "ollama/library/fixture:latest"}
+            self.assertEqual(client.post(CHAT_PATH, headers=ROUTER_HEADERS, json=payload).status_code, 200)
 
     def test_cache_sub_12ms_latency(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

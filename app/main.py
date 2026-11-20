@@ -76,17 +76,34 @@ async def cache_stats(request: Request):
 
 
 @api.get("/models")
-def list_models():
+def list_models(request: Request):
+    providers = request.app.state.router.providers
     return {
         "object": "list",
         "data": [
             {"id": "auto", "object": "model", "owned_by": "m4st"},
-            {"id": "groq/llama-3.3-70b-versatile", "object": "model", "owned_by": "groq"},
-            {"id": "gemini/gemini-1.5-flash", "object": "model", "owned_by": "google"},
-            {"id": "deepseek/deepseek-chat", "object": "model", "owned_by": "deepseek"},
-            {"id": "ollama/llama3.2", "object": "model", "owned_by": "local"}
+            *(
+                {"id": f"{p.name}/{p.default_model}", "object": "model", "owned_by": p.name}
+                for p in providers if p.configured
+            ),
         ]
     }
+
+
+@api.get("/providers")
+def provider_status(request: Request):
+    """Show configured routes and cooldowns without probing providers or returning secrets."""
+    providers = []
+    for provider in request.app.state.router.providers:
+        configured = provider.configured
+        cooldown = provider.retry_in_seconds
+        providers.append({
+            "name": provider.name,
+            "model": f"{provider.name}/{provider.default_model}",
+            "configured": configured,
+            "retry_in_seconds": cooldown if configured else 0,
+        })
+    return {"providers": providers}
 
 
 @api.post("/chat/completions")
@@ -136,7 +153,7 @@ async def chat_completions(request: Request):
             headers=response_headers,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail="Expected valid JSON values.") from exc
+        raise HTTPException(status_code=400, detail="Invalid completion parameters.") from exc
 
     response = JSONResponse(content=data, headers=response_headers)
     if cache is not None:

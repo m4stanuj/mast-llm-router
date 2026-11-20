@@ -139,9 +139,12 @@ print(response.choices[0].message.content)
 | Endpoint | Method | Description |
 |:---|:---|:---|
 | `/v1/chat/completions` | POST | Authenticated, non-streaming chat completion with auto-routing |
-| `/v1/models` | GET | Authenticated list of supported model identifiers |
+| `/v1/models` | GET | Authenticated list of configured model identifiers |
+| `/v1/providers` | GET | Authenticated configuration and cooldown status without upstream probes |
 | `/v1/cache/stats` | GET | Cache hit rate, evictions, L1 size, TTL config |
 | `/health` | GET | Public process liveness |
+
+Use `auto` for provider fallback, or pass a listed `provider/model` to stay on that provider. Use `GROQ_MODEL`, `GEMINI_MODEL`, `DEEPSEEK_MODEL`, and `OLLAMA_MODEL` to set defaults that are available to your account or installed locally. Set `OLLAMA_HOST` when your Ollama server uses a different address. The default is `http://localhost:11434/v1`.
 
 ---
 

@@ -1,6 +1,8 @@
 import os
+import math
 import time
 from typing import List, Dict, Any, Optional, Tuple
+from urllib.parse import urlsplit
 import httpx
 
 class ProviderUnavailableError(Exception):
@@ -8,24 +10,51 @@ class ProviderUnavailableError(Exception):
 
 
 class ProviderConfig:
-    def __init__(self, name: str, base_url: str, api_key_env: str, default_model: str, priority: int):
+    def __init__(self, name: str, base_url: str, api_key_env: Optional[str], default_model: str, priority: int):
         self.name = name
         self.base_url = base_url
         self.api_key_env = api_key_env
-        self.default_model = default_model
+        self.default_model = os.getenv(f"{name.upper()}_MODEL", "").strip() or default_model
         self.priority = priority
         self.rate_limited_until = 0.0
 
     @property
-    def api_key(self) -> Optional[str]:
-        return os.environ.get(self.api_key_env, "")
+    def api_key(self) -> str:
+        return os.getenv(self.api_key_env, "").strip() if self.api_key_env else ""
+
+    @property
+    def configured(self) -> bool:
+        return self.api_key_env is None or bool(self.api_key)
+
+    @property
+    def retry_in_seconds(self) -> int:
+        return max(0, math.ceil(self.rate_limited_until - time.monotonic()))
 
     @property
     def is_available(self) -> bool:
-        return time.time() >= self.rate_limited_until
+        return self.retry_in_seconds == 0
 
     def mark_rate_limited(self, cooldown_seconds: int = 60):
-        self.rate_limited_until = time.time() + cooldown_seconds
+        self.rate_limited_until = time.monotonic() + cooldown_seconds
+
+
+def _ollama_base_url() -> str:
+    host = os.getenv("OLLAMA_HOST", "").strip() or "http://localhost:11434"
+    if "://" not in host:
+        host = f"http://{host}"
+    try:
+        parsed = urlsplit(host)
+        port = parsed.port
+    except ValueError:
+        raise ValueError("OLLAMA_HOST must be an HTTP(S) address with a valid port.") from None
+    if (
+        parsed.scheme not in {"http", "https"} or not parsed.hostname
+        or parsed.username is not None or parsed.password is not None
+        or parsed.query or parsed.fragment or parsed.path.rstrip("/") not in {"", "/v1"}
+        or port == 0
+    ):
+        raise ValueError("OLLAMA_HOST must be an HTTP(S) host, optionally ending in /v1.")
+    return f"{parsed.scheme}://{parsed.netloc}/v1"
 
 class LLMRouter:
     """
@@ -57,22 +86,29 @@ class LLMRouter:
             ),
             ProviderConfig(
                 name="ollama",
-                base_url="http://localhost:11434/v1",
-                api_key_env="OLLAMA_HOST",
+                base_url=_ollama_base_url(),
+                api_key_env=None,
                 default_model="llama3.2",
                 priority=4
             )
         ]
 
     def get_candidate_providers(self) -> List[ProviderConfig]:
-        available = [p for p in self.providers if p.is_available]
+        available = [p for p in self.providers if p.configured and p.is_available]
         available.sort(key=lambda x: x.priority)
         return available
 
     async def execute_with_fallback(self, payload: Dict[str, Any], client: httpx.AsyncClient) -> Tuple[Dict[str, Any], str, float]:
+        model = payload.get("model")
+        if model is not None and (not isinstance(model, str) or not model.strip()):
+            raise ValueError("Model must be a non-empty string.")
+        provider_name, separator, upstream_model = (model or "").partition("/")
+        qualified = separator and any(p.name == provider_name for p in self.providers)
+        if qualified and not upstream_model.strip():
+            raise ValueError("A provider-qualified model must include a model name.")
+
         for provider in self.get_candidate_providers():
-            # If API key required and missing, skip to next unless local ollama
-            if provider.name != "ollama" and not provider.api_key:
+            if qualified and provider.name != provider_name:
                 continue
 
             headers = {
@@ -81,8 +117,9 @@ class LLMRouter:
             }
 
             req_payload = payload.copy()
-            # If user didn't specify or used generic 'default', use provider's best free-tier model
-            if req_payload.get("model") in ["default", "auto", None]:
+            if qualified:
+                req_payload["model"] = upstream_model
+            elif model in {"default", "auto", None}:
                 req_payload["model"] = provider.default_model
 
             start_t = time.perf_counter()
