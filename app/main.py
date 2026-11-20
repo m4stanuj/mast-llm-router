@@ -1,67 +1,81 @@
 import os
-import time
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
-import httpx
-from .cache import EmbeddedSemanticCache
-from .router import LLMRouter
+from secrets import compare_digest
 
-# Module-level state
-cache = EmbeddedSemanticCache(db_path=os.path.join(os.path.dirname(__file__), "..", "cache.db"))
-router = LLMRouter()
-http_client: httpx.AsyncClient = None
-_start_time: float = 0.0
-_request_count: int = 0
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from httpx import AsyncClient
+
+from .cache import EmbeddedSemanticCache
+from .router import LLMRouter, ProviderUnavailableError
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Modern lifespan handler (replaces deprecated on_event)."""
-    global http_client, _start_time
-    http_client = httpx.AsyncClient()
-    _start_time = time.time()
-    yield
-    await http_client.aclose()
+    app.state.router_api_key = os.getenv("ROUTER_API_KEY", "").strip()
+    cache_enabled = os.getenv("ROUTER_CACHE_ENABLED", "").strip().lower() in ("1", "true")
+    app.state.cache = (
+        EmbeddedSemanticCache(db_path=None) if app.state.router_api_key and cache_enabled else None
+    )
+    app.state.router = LLMRouter()
+    async with AsyncClient() as client:
+        app.state.http_client = client
+        yield
+
 
 app = FastAPI(
     title="mast-llm-router",
-    description="Task-Aware Free-Tier & Local LLM Router with Sub-12ms Embedded Caching",
+    description="Free-tier and local LLM router with optional in-memory caching",
     version="0.1.0",
     lifespan=lifespan
 )
 
+
 @app.get("/health")
 def health_check():
-    uptime_seconds = round(time.time() - _start_time, 1) if _start_time else 0
-    return {
-        "status": "healthy",
-        "service": "mast-llm-router",
-        "version": "0.1.0",
-        "uptime_seconds": uptime_seconds,
-        "total_requests": _request_count,
-        "cache_stats": cache.stats,
-        "providers": [
-            {"name": p.name, "available": p.is_available, "priority": p.priority}
-            for p in router.providers
-        ]
-    }
+    return {"status": "healthy", "service": "mast-llm-router"}
 
-@app.get("/v1/cache/stats")
-def cache_stats():
+
+def require_router_key(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False)),
+) -> None:
+    expected_key = getattr(request.app.state, "router_api_key", "")
+    if not expected_key:
+        raise HTTPException(status_code=503, detail="Router authentication is not configured.")
+    if credentials is None or not compare_digest(
+        credentials.credentials.encode("utf-8"), expected_key.encode("utf-8")
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="A valid router bearer token is required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+api = APIRouter(prefix="/v1", dependencies=[Depends(require_router_key)])
+
+
+@api.get("/cache/stats")
+async def cache_stats(request: Request):
     """Dedicated cache monitoring endpoint."""
-    total = cache.stats["hits"] + cache.stats["misses"]
-    hit_rate = round((cache.stats["hits"] / total * 100), 1) if total > 0 else 0.0
+    cache = request.app.state.cache
+    stats = cache.stats if cache is not None else {"hits": 0, "misses": 0, "evictions": 0}
+    total = stats["hits"] + stats["misses"]
+    hit_rate = round(stats["hits"] / total * 100, 1) if total else 0.0
     return {
-        "hits": cache.stats["hits"],
-        "misses": cache.stats["misses"],
+        "enabled": cache is not None,
+        **stats,
         "total_lookups": total,
         "hit_rate_percent": hit_rate,
-        "l1_cache_size": len(cache.l1_cache),
-        "max_l1_items": cache.max_l1_items,
-        "cache_ttl_seconds": cache.ttl_seconds
+        "l1_cache_size": len(cache.l1_cache) if cache is not None else 0,
+        "max_l1_items": cache.max_l1_items if cache is not None else 0,
+        "cache_ttl_seconds": cache.ttl_seconds if cache is not None else 0,
     }
 
-@app.get("/v1/models")
+
+@api.get("/models")
 def list_models():
     return {
         "object": "list",
@@ -74,35 +88,60 @@ def list_models():
         ]
     }
 
-@app.post("/v1/chat/completions")
+
+@api.post("/chat/completions")
 async def chat_completions(request: Request):
-    global _request_count
-    _request_count += 1
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Expected a JSON object.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Expected a JSON object.")
+    if payload.get("stream") is True:
+        raise HTTPException(status_code=400, detail="Streaming completions are unsupported.")
 
-    payload = await request.json()
-    messages = payload.get("messages", [])
-    model = payload.get("model", "auto")
-    temperature = payload.get("temperature", 0.7)
+    response_headers = {"Cache-Control": "no-store"}
+    cache = request.app.state.cache
+    if cache is not None:
+        try:
+            prompt_hash = cache.generate_hash(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Expected valid JSON values.") from exc
+        cached_result = cache.get(prompt_hash)
+        if cached_result is not None:
+            data, lookup_latency_ms = cached_result
+            metadata = {
+                **data["_router_metadata"],
+                "cached": True,
+                "cache_lookup_latency_ms": round(lookup_latency_ms, 3),
+            }
+            return JSONResponse(
+                content={**data, "_router_metadata": metadata}, headers=response_headers
+            )
 
-    # 1. Check Sub-12ms Embedded Cache
-    prompt_hash = cache.generate_hash(messages, model, temperature)
-    cached_result = cache.get(prompt_hash)
+    try:
+        data, _, latency_ms = await request.app.state.router.execute_with_fallback(
+            payload, request.app.state.http_client
+        )
+    except ProviderUnavailableError:
+        return JSONResponse(
+            content={
+                "error": {
+                    "message": "No inference provider could complete the request.",
+                    "type": "service_unavailable",
+                    "code": "provider_unavailable",
+                },
+            },
+            status_code=503,
+            headers=response_headers,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Expected valid JSON values.") from exc
 
-    if cached_result:
-        data, lookup_latency_ms = cached_result
-        # Inject cache hit metadata
-        response_copy = data.copy()
-        response_copy["_router_metadata"] = {
-            "cached": True,
-            "cache_lookup_latency_ms": round(lookup_latency_ms, 3),
-            "cost_saved_usd": 0.03
-        }
-        return JSONResponse(content=response_copy)
+    response = JSONResponse(content=data, headers=response_headers)
+    if cache is not None:
+        cache.set(prompt_hash, payload.get("model", "auto"), data, latency_ms)
+    return response
 
-    # 2. Cache Miss: Execute Router with Waterfall Failover
-    data, provider, latency_ms = await router.execute_with_fallback(payload, http_client)
 
-    # 3. Store into Cache for future requests
-    cache.set(prompt_hash, model, data, latency_ms)
-
-    return JSONResponse(content=data)
+app.include_router(api)

@@ -2,26 +2,25 @@ import hashlib
 import json
 import sqlite3
 import time
+from contextlib import closing
 from typing import Optional, Tuple, Dict, Any
 
 class EmbeddedSemanticCache:
     """
-    Sub-12ms Embedded Semantic & Exact Match Cache
-    Uses SQLite in WAL (Write-Ahead-Logging) mode with an in-memory L1 LRU layer.
-    Zero-Redis, zero-Docker dependency.
-    Supports configurable TTL for automatic cache expiry.
+    Exact-match cache with in-memory storage and optional SQLite persistence.
     """
-    def __init__(self, db_path: str = "cache.db", max_l1_items: int = 500, ttl_seconds: int = 3600):
+    def __init__(self, db_path: Optional[str] = "cache.db", max_l1_items: int = 500, ttl_seconds: int = 3600):
         self.db_path = db_path
         self.max_l1_items = max_l1_items
         self.ttl_seconds = ttl_seconds
         self.l1_cache: Dict[str, Dict[str, Any]] = {}
         self._l1_timestamps: Dict[str, float] = {}
         self.stats = {"hits": 0, "misses": 0, "evictions": 0}
-        self._init_db()
+        if db_path is not None:
+            self._init_db()
 
     def _init_db(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("""
@@ -35,15 +34,10 @@ class EmbeddedSemanticCache:
             """)
             conn.commit()
 
-    def generate_hash(self, messages: list, model: str, temperature: float = 0.7) -> str:
-        # Normalize messages to avoid whitespace/casing drift
-        normalized = []
-        for m in messages:
-            role = m.get("role", "").strip().lower()
-            content = m.get("content", "").strip()
-            normalized.append(f"{role}:{content}")
-        payload = f"{model}|{temperature:.2f}|{'|'.join(normalized)}"
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    def generate_hash(self, payload: Dict[str, Any]) -> str:
+        """Hash the complete request while ignoring JSON object key order."""
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def _is_expired(self, created_at: float) -> bool:
         """Check if a cache entry has exceeded its TTL."""
@@ -64,8 +58,12 @@ class EmbeddedSemanticCache:
                 self.stats["hits"] += 1
                 return self.l1_cache[prompt_hash], elapsed_ms
 
+        if self.db_path is None:
+            self.stats["misses"] += 1
+            return None
+
         # Check L2 SQLite WAL (<5ms)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT response_json, created_at FROM prompt_cache WHERE prompt_hash = ?", (prompt_hash,))
             row = cursor.fetchone()
@@ -104,8 +102,11 @@ class EmbeddedSemanticCache:
         self.l1_cache[prompt_hash] = response_data
         self._l1_timestamps[prompt_hash] = now
 
+        if self.db_path is None:
+            return
+
         # Write L2
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO prompt_cache (prompt_hash, model, response_json, created_at, latency_ms) VALUES (?, ?, ?, ?, ?)",
                 (prompt_hash, model, json.dumps(response_data), now, latency_ms)
@@ -114,8 +115,11 @@ class EmbeddedSemanticCache:
 
     def cleanup_expired(self) -> int:
         """Remove all expired entries from L2 storage. Returns count of removed entries."""
+        if self.db_path is None:
+            return 0
+
         cutoff = time.time() - self.ttl_seconds
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) FROM prompt_cache WHERE created_at < ?", (cutoff,))
             count = cursor.fetchone()[0]

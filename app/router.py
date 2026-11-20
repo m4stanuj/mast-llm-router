@@ -3,6 +3,10 @@ import time
 from typing import List, Dict, Any, Optional, Tuple
 import httpx
 
+class ProviderUnavailableError(Exception):
+    """No provider returned a usable completion."""
+
+
 class ProviderConfig:
     def __init__(self, name: str, base_url: str, api_key_env: str, default_model: str, priority: int):
         self.name = name
@@ -66,15 +70,7 @@ class LLMRouter:
         return available
 
     async def execute_with_fallback(self, payload: Dict[str, Any], client: httpx.AsyncClient) -> Tuple[Dict[str, Any], str, float]:
-        candidates = self.get_candidate_providers()
-        if not candidates:
-            # All providers rate-limited, reset shortest cooldown
-            self.providers.sort(key=lambda p: p.rate_limited_until)
-            candidates = [self.providers[0]]
-
-        last_error = None
-
-        for provider in candidates:
+        for provider in self.get_candidate_providers():
             # If API key required and missing, skip to next unless local ollama
             if provider.name != "ollama" and not provider.api_key:
                 continue
@@ -97,49 +93,33 @@ class LLMRouter:
                     json=req_payload,
                     timeout=15.0
                 )
-
-                # If rate limited (429) or temporary server error (503)
-                if response.status_code in [429, 503]:
-                    provider.mark_rate_limited(cooldown_seconds=60)
-                    last_error = f"{provider.name} rate limited (HTTP {response.status_code})"
-                    continue
-
-                if response.status_code == 200:
-                    latency = (time.perf_counter() - start_t) * 1000
-                    data = response.json()
-                    data["_router_metadata"] = {
-                        "provider": provider.name,
-                        "model": req_payload["model"],
-                        "latency_ms": round(latency, 2),
-                        "cached": False
-                    }
-                    return data, provider.name, latency
-                else:
-                    last_error = f"{provider.name} error: {response.text[:100]}"
-            except Exception as e:
+            except httpx.RequestError:
                 provider.mark_rate_limited(cooldown_seconds=30)
-                last_error = f"{provider.name} exception: {str(e)}"
                 continue
 
-        # If all live endpoints fail or no keys provided, return structured simulation fallback for dev/testing
-        mock_response = {
-            "id": f"chatcmpl-mock-{int(time.time())}",
-            "object": "chat.completion",
-            "created": int(time.time()),
-            "model": "fallback-simulation",
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": "Hello from mast-llm-router! (Active fallback chain triggered. Set GROQ_API_KEY or start Ollama for live inference)."
-                },
-                "finish_reason": "stop"
-            }],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
-            "_router_metadata": {
-                "provider": "simulation-fallback",
-                "last_error": last_error,
+            if response.status_code in (429, 503):
+                provider.mark_rate_limited(cooldown_seconds=60)
+            if response.status_code != 200:
+                continue
+
+            try:
+                data = response.json()
+            except ValueError:
+                continue
+            choices = data.get("choices") if isinstance(data, dict) else None
+            if not isinstance(choices, list) or not choices or not all(
+                isinstance(choice, dict) and isinstance(choice.get("message"), dict)
+                for choice in choices
+            ):
+                continue
+
+            latency = (time.perf_counter() - start_t) * 1000
+            data["_router_metadata"] = {
+                "provider": provider.name,
+                "model": req_payload["model"],
+                "latency_ms": round(latency, 2),
                 "cached": False
             }
-        }
-        return mock_response, "simulation-fallback", 1.0
+            return data, provider.name, latency
+
+        raise ProviderUnavailableError

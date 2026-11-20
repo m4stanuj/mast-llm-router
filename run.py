@@ -23,13 +23,13 @@ if __name__ == "__main__":
     load_dotenv()
     print("""
 ⚡ mast-llm-router v0.1.0
-Task-Aware Free-Tier & Local LLM Router with Sub-12ms Embedded Caching
+Free-tier and local LLM router with optional in-memory caching
 Waterfall Chain: Groq -> Gemini -> DeepSeek -> Ollama
 Endpoints:
   POST /v1/chat/completions   (OpenAI-compatible)
   GET  /v1/models             (Available models)
   GET  /v1/cache/stats         (Cache monitoring)
-  GET  /health                (Health check + uptime)
+  GET  /health                (Process liveness)
 Serving on: http://127.0.0.1:8000
 ----------------------------------------------------------------------
     """)

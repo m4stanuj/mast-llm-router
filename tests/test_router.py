@@ -1,87 +1,219 @@
 import os
 import sys
+import tempfile
 import time
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
-
+import httpx
 from fastapi.testclient import TestClient
 
-# Add project root to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.cache import EmbeddedSemanticCache
-from app.router import LLMRouter, ProviderConfig
 from app.main import app
 
-def test_cache_sub_12ms_latency():
-    print("\n⚡ [TEST] Benchmarking Embedded Cache Retrieval Latency...")
-    cache = EmbeddedSemanticCache(db_path="test_cache.db")
-    messages = [{"role": "user", "content": "What is the capital of France?"}]
-    prompt_hash = cache.generate_hash(messages, "auto", 0.7)
 
-    # First write
-    cache.set(prompt_hash, "auto", {"answer": "Paris"}, latency_ms=120.0)
+ROUTER_HEADERS = {"Authorization": "Bearer test-router-key"}
+CHAT_PATH = "/v1/chat/completions"
+PAYLOAD = {"model": "auto", "messages": [{"role": "user", "content": "Fixture prompt"}]}
 
-    # Read and measure
-    start = time.perf_counter()
-    result = cache.get(prompt_hash)
-    elapsed_ms = (time.perf_counter() - start) * 1000
 
-    assert result is not None
-    data, internal_ms = result
-    assert data["answer"] == "Paris"
-    print(f"✔ Cache Hit Latency: {elapsed_ms:.3f} ms (Guaranteed < 12.000 ms)")
-    assert elapsed_ms < 12.0, f"Expected cache hit < 12ms, got {elapsed_ms}ms"
+def completion() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-fixture",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Fixture reply"}}],
+        },
+    )
 
-    # Cleanup test db
-    try:
-        if os.path.exists("test_cache.db"):
-            os.remove("test_cache.db")
-    except Exception:
-        pass
 
-def test_router_failover_order():
-    print("⚡ [TEST] Verifying Provider Failover Order & Rate Limit Handling...")
-    router = LLMRouter()
-    initial_candidates = [p.name for p in router.get_candidate_providers()]
-    assert initial_candidates[0] == "groq"
+class RouterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        env = patch.dict(os.environ, {"ROUTER_API_KEY": "test-router-key", "GROQ_API_KEY": "test-groq-key"})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("ROUTER_CACHE_ENABLED", "GEMINI_API_KEY", "DEEPSEEK_API_KEY", "OLLAMA_HOST"):
+            os.environ.pop(name, None)
 
-    # Simulate Groq 429 rate limit
-    groq = next(p for p in router.providers if p.name == "groq")
-    groq.mark_rate_limited(cooldown_seconds=30)
+    @contextmanager
+    def router_client(self, provider):
+        upstream = httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False)
+        with patch("app.main.AsyncClient", return_value=upstream), TestClient(app) as client:
+            yield client
 
-    updated_candidates = [p.name for p in router.get_candidate_providers()]
-    assert updated_candidates[0] == "gemini", "Should fallback to Gemini when Groq is rate-limited"
-    print("✔ Auto-failover successfully bypassed 429 rate-limited provider.")
+    def unexpected_provider_call(self, request: httpx.Request) -> None:
+        self.fail("This request should stop at the router")
 
-def test_api_chat_completions_endpoint():
-    print("⚡ [TEST] Testing /v1/chat/completions endpoint...")
-    client = TestClient(app)
+    def test_v1_fails_closed_without_configured_key(self) -> None:
+        os.environ.pop("ROUTER_API_KEY")
+        os.environ["ROUTER_CACHE_ENABLED"] = "true"
+        with self.router_client(self.unexpected_provider_call) as client:
+            for method, path in (
+                ("POST", CHAT_PATH),
+                ("GET", "/v1/models"),
+                ("GET", "/v1/cache/stats"),
+            ):
+                with self.subTest(path=path):
+                    self.assertEqual(client.request(method, path, headers=ROUTER_HEADERS).status_code, 503)
+            self.assertIsNone(client.app.state.cache)
+            self.assertEqual(client.get("/health").json(), {"status": "healthy", "service": "mast-llm-router"})
 
-    # 1. Cold request
-    resp1 = client.post("/v1/chat/completions", json={
-        "messages": [{"role": "user", "content": "Ping test"}],
-        "model": "auto"
-    })
-    assert resp1.status_code == 200
-    data1 = resp1.json()
-    assert "_router_metadata" in data1
-    assert data1["_router_metadata"]["cached"] is False
+    def test_v1_requires_valid_bearer_credentials(self) -> None:
+        with self.router_client(self.unexpected_provider_call) as client:
+            for method, path in (
+                ("POST", CHAT_PATH),
+                ("GET", "/v1/models"),
+                ("GET", "/v1/cache/stats"),
+            ):
+                for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic test-router-key"}):
+                    with self.subTest(path=path, headers=headers):
+                        response = client.request(method, path, headers=headers)
+                        self.assertEqual(response.status_code, 401)
+                        self.assertEqual(response.headers["WWW-Authenticate"], "Bearer")
+            self.assertEqual(client.get("/v1/models", headers=ROUTER_HEADERS).status_code, 200)
 
-    # 2. Warm request (Cache Hit)
-    resp2 = client.post("/v1/chat/completions", json={
-        "messages": [{"role": "user", "content": "Ping test"}],
-        "model": "auto"
-    })
-    assert resp2.status_code == 200
-    data2 = resp2.json()
-    assert data2["_router_metadata"]["cached"] is True
-    lookup_ms = data2["_router_metadata"]["cache_lookup_latency_ms"]
-    print(f"✔ API Returned Cached Response in {lookup_ms} ms with $0.03 cost saved!")
+    def test_cache_is_disabled_by_default(self) -> None:
+        calls = []
+
+        def provider(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            self.assertEqual(request.headers["Authorization"], "Bearer test-groq-key")
+            return completion()
+
+        with self.router_client(provider) as client:
+            for _ in range(2):
+                response = client.post(CHAT_PATH, headers=ROUTER_HEADERS, json=PAYLOAD)
+                self.assertEqual(response.status_code, 200)
+                self.assertFalse(response.json()["_router_metadata"]["cached"])
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(len(calls), 2)
+            stats = client.get("/v1/cache/stats", headers=ROUTER_HEADERS).json()
+            self.assertFalse(stats["enabled"])
+            self.assertEqual(stats["total_lookups"], 0)
+
+    def test_opt_in_cache_keys_the_complete_request(self) -> None:
+        os.environ["ROUTER_CACHE_ENABLED"] = "1"
+        calls = []
+
+        def provider(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return completion()
+
+        payload = {
+            "model": "auto",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Fixture prompt "}]}],
+            "temperature": 0.701,
+            "tools": [{"type": "function", "function": {"name": "fixture"}}],
+            "response_format": {"type": "json_object"},
+        }
+        reordered = {
+            **dict(reversed(list(payload.items()))),
+            "messages": [{"content": [{"text": "Fixture prompt ", "type": "text"}], "role": "user"}],
+        }
+
+        with self.router_client(provider) as client:
+            self.assertIsNone(client.app.state.cache.db_path)
+            cold_response = client.post(CHAT_PATH, headers=ROUTER_HEADERS, json=payload)
+            self.assertEqual(cold_response.status_code, 200)
+            self.assertFalse(cold_response.json()["_router_metadata"]["cached"])
+            warm_response = client.post(CHAT_PATH, headers=ROUTER_HEADERS, json=reordered)
+            self.assertEqual(warm_response.status_code, 200)
+            self.assertTrue(warm_response.json()["_router_metadata"]["cached"])
+            self.assertEqual(warm_response.json()["_router_metadata"]["provider"], "groq")
+            self.assertEqual(len(calls), 1)
+
+            for changed in (
+                {"messages": [{"role": "user", "content": [{"type": "text", "text": "Fixture prompt"}]}]},
+                {"temperature": 0.702},
+                {"tools": [{"type": "function", "function": {"name": "different_fixture"}}]},
+                {"response_format": {"type": "text"}},
+                {"max_tokens": 12},
+            ):
+                response = client.post(CHAT_PATH, headers=ROUTER_HEADERS, json={**payload, **changed})
+                self.assertEqual(response.status_code, 200)
+                self.assertFalse(response.json()["_router_metadata"]["cached"])
+
+            self.assertEqual(len(calls), 6)
+
+        with self.router_client(provider) as client:
+            after_restart = client.post(CHAT_PATH, headers=ROUTER_HEADERS, json=payload)
+            self.assertFalse(after_restart.json()["_router_metadata"]["cached"])
+
+    def test_rate_limit_falls_through_to_real_provider(self) -> None:
+        os.environ["GEMINI_API_KEY"] = "test-gemini-key"
+        hosts = []
+
+        def provider(request: httpx.Request) -> httpx.Response:
+            hosts.append(request.url.host)
+            if request.url.host == "api.groq.com":
+                return httpx.Response(429)
+            return completion()
+
+        with self.router_client(provider) as client:
+            for _ in range(2):
+                response = client.post(CHAT_PATH, headers=ROUTER_HEADERS, json=PAYLOAD)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["_router_metadata"]["provider"], "gemini")
+
+        self.assertEqual(
+            hosts,
+            ["api.groq.com", "generativelanguage.googleapis.com", "generativelanguage.googleapis.com"],
+        )
+
+    def test_provider_failure_is_safe_and_never_cached(self) -> None:
+        os.environ["ROUTER_CACHE_ENABLED"] = "true"
+        responses = iter((
+            httpx.Response(200, json={"choices": [{}], "error": "private upstream context"}),
+            httpx.Response(401, text="private upstream context"),
+            completion(),
+        ))
+
+        with self.router_client(lambda request: next(responses)) as client:
+            failed = client.post(CHAT_PATH, headers=ROUTER_HEADERS, json=PAYLOAD)
+            self.assertEqual(failed.status_code, 503)
+            self.assertEqual(failed.json()["error"]["code"], "provider_unavailable")
+            self.assertNotIn("private upstream context", failed.text)
+            self.assertEqual(client.get("/v1/cache/stats", headers=ROUTER_HEADERS).json()["l1_cache_size"], 0)
+
+            cold = client.post(CHAT_PATH, headers=ROUTER_HEADERS, json=PAYLOAD)
+            self.assertEqual(cold.status_code, 200)
+            self.assertFalse(cold.json()["_router_metadata"]["cached"])
+            warm = client.post(CHAT_PATH, headers=ROUTER_HEADERS, json=PAYLOAD)
+            self.assertEqual(warm.status_code, 200)
+            self.assertTrue(warm.json()["_router_metadata"]["cached"])
+
+    def test_provider_cooldowns_do_not_trigger_extra_requests(self) -> None:
+        os.environ.pop("GROQ_API_KEY")
+        calls = []
+
+        def provider(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            raise httpx.ConnectError("Fixture connection failure", request=request)
+
+        with self.router_client(provider) as client:
+            for _ in range(2):
+                response = client.post(CHAT_PATH, headers=ROUTER_HEADERS, json=PAYLOAD)
+                self.assertEqual(response.status_code, 503)
+
+        self.assertEqual([request.url.host for request in calls], ["localhost"])
+
+    def test_cache_sub_12ms_latency(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cache = EmbeddedSemanticCache(db_path=str(Path(directory) / "cache.db"))
+            prompt_hash = cache.generate_hash(PAYLOAD)
+            cache.set(prompt_hash, "auto", {"answer": "Fixture reply"}, latency_ms=120.0)
+            start = time.perf_counter()
+            result = cache.get(prompt_hash)
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            self.assertIsNotNone(result)
+            self.assertEqual(result[0], {"answer": "Fixture reply"})
+            self.assertLess(elapsed_ms, 12.0)
+
 
 if __name__ == "__main__":
-    test_cache_sub_12ms_latency()
-    test_router_failover_order()
-    test_api_chat_completions_endpoint()
-    print("\n🎉 ALL MAST-LLM-ROUTER TESTS PASSED PERFECTLY!\n")
+    unittest.main(verbosity=2)
