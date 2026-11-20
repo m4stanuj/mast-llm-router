@@ -1,3 +1,4 @@
+import asyncio
 import os
 from contextlib import asynccontextmanager
 from secrets import compare_digest
@@ -19,6 +20,13 @@ async def lifespan(app: FastAPI):
         EmbeddedSemanticCache(db_path=None) if app.state.router_api_key and cache_enabled else None
     )
     app.state.router = LLMRouter()
+    try:
+        timeout = float(os.getenv("ROUTER_TIMEOUT_SECONDS", "25"))
+        if not 0 < timeout <= 300:
+            raise ValueError
+    except ValueError:
+        raise ValueError("ROUTER_TIMEOUT_SECONDS must be greater than 0 and at most 300.") from None
+    app.state.request_timeout_seconds = timeout
     async with AsyncClient() as client:
         app.state.http_client = client
         yield
@@ -137,8 +145,19 @@ async def chat_completions(request: Request):
             )
 
     try:
-        data, _, latency_ms = await request.app.state.router.execute_with_fallback(
-            payload, request.app.state.http_client
+        data, _, latency_ms = await asyncio.wait_for(
+            request.app.state.router.execute_with_fallback(payload, request.app.state.http_client),
+            timeout=request.app.state.request_timeout_seconds,
+        )
+    except asyncio.TimeoutError:
+        return JSONResponse(
+            content={"error": {
+                "message": "The router did not complete the request before its deadline.",
+                "type": "gateway_timeout",
+                "code": "router_timeout",
+            }},
+            status_code=504,
+            headers=response_headers,
         )
     except ProviderUnavailableError:
         return JSONResponse(

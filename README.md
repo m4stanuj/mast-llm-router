@@ -106,6 +106,8 @@ Every `/v1` endpoint requires `Authorization: Bearer <router-token>`. Missing or
 Caching is off by default. Set `ROUTER_CACHE_ENABLED=true` only if all holders of the shared router token can reuse identical requests. The cache keys on the full JSON request, including messages, tools, and generation options. Completions remain in memory and clear at restart. This release leaves any legacy `cache.db` and related SQLite files from previous releases on disk for the operator to manage.
 
 ### 3. Start the Router
+
+The provider fallback chain has a 25-second request deadline. Set `ROUTER_TIMEOUT_SECONDS` to change it. A request that exhausts this deadline receives HTTP 504.
 ```bash
 python run.py
 # Server runs on http://127.0.0.1:8000

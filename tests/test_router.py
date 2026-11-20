@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import sys
@@ -41,6 +42,7 @@ class RouterTests(unittest.TestCase):
         for name in (
             "ROUTER_CACHE_ENABLED", "GEMINI_API_KEY", "DEEPSEEK_API_KEY",
             "OLLAMA_HOST", "OLLAMA_MODEL", "GROQ_MODEL", "GEMINI_MODEL", "DEEPSEEK_MODEL",
+            "ROUTER_TIMEOUT_SECONDS",
         ):
             os.environ.pop(name, None)
 
@@ -260,6 +262,26 @@ class RouterTests(unittest.TestCase):
             self.assertIsNotNone(result)
             self.assertEqual(result[0], {"answer": "Fixture reply"})
             self.assertLess(elapsed_ms, 12.0)
+
+
+    def test_request_deadline_cancels_hanging_provider_and_does_not_cache(self) -> None:
+        os.environ["ROUTER_TIMEOUT_SECONDS"] = "0.05"
+        os.environ["ROUTER_CACHE_ENABLED"] = "true"
+        cancelled = []
+
+        async def provider(request: httpx.Request) -> httpx.Response:
+            try:
+                await asyncio.sleep(10)
+            finally:
+                cancelled.append(request.url.host)
+            return completion()
+
+        with self.router_client(provider) as client:
+            response = client.post(CHAT_PATH, headers=ROUTER_HEADERS, json=PAYLOAD)
+            self.assertEqual(response.status_code, 504)
+            self.assertEqual(response.json()["error"]["code"], "router_timeout")
+            self.assertEqual(client.get("/v1/cache/stats", headers=ROUTER_HEADERS).json()["l1_cache_size"], 0)
+        self.assertEqual(cancelled, ["api.groq.com"])
 
 
 if __name__ == "__main__":
