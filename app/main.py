@@ -1,9 +1,11 @@
 import os
 import time
 from contextlib import asynccontextmanager
+
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-import httpx
+
 from .cache import EmbeddedSemanticCache
 from .router import LLMRouter
 
@@ -65,13 +67,11 @@ def cache_stats():
 def list_models():
     return {
         "object": "list",
-        "data": [
-            {"id": "auto", "object": "model", "owned_by": "m4st"},
-            {"id": "groq/llama-3.3-70b-versatile", "object": "model", "owned_by": "groq"},
-            {"id": "gemini/gemini-1.5-flash", "object": "model", "owned_by": "google"},
-            {"id": "deepseek/deepseek-chat", "object": "model", "owned_by": "deepseek"},
-            {"id": "ollama/llama3.2", "object": "model", "owned_by": "local"}
-        ]
+        "data": [{"id": "auto", "object": "model", "owned_by": "m4st"}]
+        + [
+            {"id": f"{p.name}/{p.default_model}", "object": "model", "owned_by": p.name}
+            for p in router.providers
+        ],
     }
 
 @app.post("/v1/chat/completions")
@@ -100,7 +100,7 @@ async def chat_completions(request: Request):
         return JSONResponse(content=response_copy)
 
     # 2. Cache Miss: Execute Router with Waterfall Failover
-    data, provider, latency_ms = await router.execute_with_fallback(payload, http_client)
+    data, _provider, latency_ms = await router.execute_with_fallback(payload, http_client)
 
     # 3. Store into Cache for future requests
     cache.set(prompt_hash, model, data, latency_ms)

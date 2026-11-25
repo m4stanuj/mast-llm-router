@@ -55,30 +55,29 @@ def test_router_failover_order():
     assert updated_candidates[0] == "gemini", "Should fallback to Gemini when Groq is rate-limited"
     print("✔ Auto-failover successfully bypassed 429 rate-limited provider.")
 
-def test_api_chat_completions_endpoint():
+def test_api_chat_completions_endpoint(tmp_path):
     print("⚡ [TEST] Testing /v1/chat/completions endpoint...")
-    client = TestClient(app)
+    import app.main as main_mod
+    main_mod.cache = EmbeddedSemanticCache(db_path=str(tmp_path / "router_test_cache.db"))
+    with TestClient(app) as client:
+        # 1. Cold request
+        resp1 = client.post("/v1/chat/completions", json={
+            "messages": [{"role": "user", "content": f"Ping test {time.time()}"}],
+            "model": "auto"
+        })
+        assert resp1.status_code == 200
+        data1 = resp1.json()
+        assert "_router_metadata" in data1
+        assert data1["_router_metadata"]["cached"] is False
 
-    # 1. Cold request
-    resp1 = client.post("/v1/chat/completions", json={
-        "messages": [{"role": "user", "content": "Ping test"}],
-        "model": "auto"
-    })
-    assert resp1.status_code == 200
-    data1 = resp1.json()
-    assert "_router_metadata" in data1
-    assert data1["_router_metadata"]["cached"] is False
-
-    # 2. Warm request (Cache Hit)
-    resp2 = client.post("/v1/chat/completions", json={
-        "messages": [{"role": "user", "content": "Ping test"}],
-        "model": "auto"
-    })
-    assert resp2.status_code == 200
-    data2 = resp2.json()
-    assert data2["_router_metadata"]["cached"] is True
-    lookup_ms = data2["_router_metadata"]["cache_lookup_latency_ms"]
-    print(f"✔ API Returned Cached Response in {lookup_ms} ms with $0.03 cost saved!")
+        # 2. Warm request (Cache Hit)
+        msg = resp1.request.content
+        resp2 = client.post("/v1/chat/completions", content=msg, headers={"Content-Type": "application/json"})
+        assert resp2.status_code == 200
+        data2 = resp2.json()
+        assert data2["_router_metadata"]["cached"] is True
+        lookup_ms = data2["_router_metadata"]["cache_lookup_latency_ms"]
+        print(f"✔ API Returned Cached Response in {lookup_ms} ms with $0.03 cost saved!")
 
 if __name__ == "__main__":
     test_cache_sub_12ms_latency()
