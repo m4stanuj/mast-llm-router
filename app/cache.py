@@ -2,6 +2,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from threading import Lock
 from typing import Optional, Tuple, Dict, Any
 
 class EmbeddedSemanticCache:
@@ -18,22 +19,38 @@ class EmbeddedSemanticCache:
         self.l1_cache: Dict[str, Dict[str, Any]] = {}
         self._l1_timestamps: Dict[str, float] = {}
         self.stats = {"hits": 0, "misses": 0, "evictions": 0}
-        self._init_db()
+        self._lock = Lock()
+        self._connection = None
+        self.open()
 
-    def _init_db(self):
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS prompt_cache (
-                    prompt_hash TEXT PRIMARY KEY,
-                    model TEXT,
-                    response_json TEXT,
-                    created_at REAL,
-                    latency_ms REAL
-                )
-            """)
-            conn.commit()
+    def open(self):
+        with self._lock:
+            if self._connection is not None:
+                return
+            conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            try:
+                with conn:
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                    conn.execute("PRAGMA synchronous=NORMAL;")
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS prompt_cache (
+                            prompt_hash TEXT PRIMARY KEY,
+                            model TEXT,
+                            response_json TEXT,
+                            created_at REAL,
+                            latency_ms REAL
+                        )
+                    """)
+            except BaseException:
+                conn.close()
+                raise
+            self._connection = conn
+
+    def close(self):
+        with self._lock:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
 
     def generate_hash(self, messages: list, model: str, temperature: float = 0.7) -> str:
         # Normalize messages to avoid whitespace/casing drift
@@ -49,78 +66,66 @@ class EmbeddedSemanticCache:
         """Check if a cache entry has exceeded its TTL."""
         return (time.time() - created_at) > self.ttl_seconds
 
-    def get(self, prompt_hash: str) -> Optional[Tuple[Dict[str, Any], float]]:
-        start_t = time.perf_counter()
+    @staticmethod
+    def _is_cacheable(data: Dict[str, Any]) -> bool:
+        return data.get("_router_metadata", {}).get("provider") != "simulation-fallback"
 
-        # Check L1 memory first (<1ms)
-        if prompt_hash in self.l1_cache:
-            # Check TTL
-            if self._is_expired(self._l1_timestamps.get(prompt_hash, 0)):
+    def get(self, prompt_hash: str) -> Optional[Tuple[Dict[str, Any], float]]:
+        start = time.perf_counter()
+        with self._lock:
+            if prompt_hash in self.l1_cache:
+                if not self._is_expired(self._l1_timestamps[prompt_hash]):
+                    self.stats["hits"] += 1
+                    return self.l1_cache[prompt_hash], (time.perf_counter() - start) * 1000
                 del self.l1_cache[prompt_hash]
                 del self._l1_timestamps[prompt_hash]
                 self.stats["evictions"] += 1
-            else:
-                elapsed_ms = (time.perf_counter() - start_t) * 1000
-                self.stats["hits"] += 1
-                return self.l1_cache[prompt_hash], elapsed_ms
 
-        # Check L2 SQLite WAL (<5ms)
-        with sqlite3.connect(self.db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT response_json, created_at FROM prompt_cache WHERE prompt_hash = ?", (prompt_hash,))
-            row = cursor.fetchone()
+            row = self._connection.execute(
+                "SELECT response_json, created_at FROM prompt_cache WHERE prompt_hash = ?",
+                (prompt_hash,),
+            ).fetchone()
             if row:
-                # Check TTL
-                if self._is_expired(row[1]):
-                    conn.execute("DELETE FROM prompt_cache WHERE prompt_hash = ?", (prompt_hash,))
-                    conn.commit()
-                    self.stats["evictions"] += 1
-                    self.stats["misses"] += 1
-                    return None
+                response_json, created_at = row
+                data = None if self._is_expired(created_at) else json.loads(response_json)
+                if data is not None and self._is_cacheable(data):
+                    self._store_l1(prompt_hash, data, created_at)
+                    self.stats["hits"] += 1
+                    return data, (time.perf_counter() - start) * 1000
+                with self._connection as conn:
+                    conn.execute(
+                        "DELETE FROM prompt_cache WHERE prompt_hash = ? AND created_at = ?",
+                        (prompt_hash, created_at),
+                    )
+                self.stats["evictions"] += 1
 
-                data = json.loads(row[0])
-                # Promote to L1
-                if len(self.l1_cache) >= self.max_l1_items:
-                    evict_key = next(iter(self.l1_cache))
-                    del self.l1_cache[evict_key]
-                    del self._l1_timestamps[evict_key]
-                self.l1_cache[prompt_hash] = data
-                self._l1_timestamps[prompt_hash] = row[1]
-                elapsed_ms = (time.perf_counter() - start_t) * 1000
-                self.stats["hits"] += 1
-                return data, elapsed_ms
+            self.stats["misses"] += 1
+            return None
 
-        self.stats["misses"] += 1
-        return None
-
-    def set(self, prompt_hash: str, model: str, response_data: Dict[str, Any], latency_ms: float):
-        now = time.time()
-
-        # Update L1
-        if len(self.l1_cache) >= self.max_l1_items:
+    def _store_l1(self, prompt_hash, data, created_at):
+        if prompt_hash not in self.l1_cache and len(self.l1_cache) >= self.max_l1_items:
             evict_key = next(iter(self.l1_cache))
             del self.l1_cache[evict_key]
             del self._l1_timestamps[evict_key]
-        self.l1_cache[prompt_hash] = response_data
-        self._l1_timestamps[prompt_hash] = now
+        self.l1_cache[prompt_hash] = data
+        self._l1_timestamps[prompt_hash] = created_at
 
-        # Write L2
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO prompt_cache (prompt_hash, model, response_json, created_at, latency_ms) VALUES (?, ?, ?, ?, ?)",
-                (prompt_hash, model, json.dumps(response_data), now, latency_ms)
-            )
-            conn.commit()
+    def set(self, prompt_hash: str, model: str, response_data: Dict[str, Any], latency_ms: float):
+        if not self._is_cacheable(response_data):
+            return
+        with self._lock:
+            now = time.time()
+            with self._connection as conn:
+                conn.execute(
+                    """INSERT OR REPLACE INTO prompt_cache
+                    (prompt_hash, model, response_json, created_at, latency_ms) VALUES (?, ?, ?, ?, ?)""",
+                    (prompt_hash, model, json.dumps(response_data), now, latency_ms),
+                )
+            self._store_l1(prompt_hash, response_data, now)
 
     def cleanup_expired(self) -> int:
         """Remove all expired entries from L2 storage. Returns count of removed entries."""
         cutoff = time.time() - self.ttl_seconds
-        with sqlite3.connect(self.db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM prompt_cache WHERE created_at < ?", (cutoff,))
-            count = cursor.fetchone()[0]
-            if count > 0:
-                conn.execute("DELETE FROM prompt_cache WHERE created_at < ?", (cutoff,))
-                conn.commit()
-            return count
+        with self._lock, self._connection as conn:
+            return conn.execute("DELETE FROM prompt_cache WHERE created_at < ?", (cutoff,)).rowcount
 
