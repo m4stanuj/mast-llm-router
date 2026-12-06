@@ -20,10 +20,17 @@ _request_count: int = 0
 async def lifespan(app: FastAPI):
     """Modern lifespan handler (replaces deprecated on_event)."""
     global http_client, _start_time
+    active_cache = cache
+    active_cache.open()
     http_client = httpx.AsyncClient()
     _start_time = time.time()
-    yield
-    await http_client.aclose()
+    try:
+        yield
+    finally:
+        try:
+            await http_client.aclose()
+        finally:
+            active_cache.close()
 
 app = FastAPI(
     title="mast-llm-router",
@@ -93,9 +100,10 @@ async def chat_completions(request: Request):
         # Inject cache hit metadata
         response_copy = data.copy()
         response_copy["_router_metadata"] = {
+            **data.get("_router_metadata", {}),
             "cached": True,
             "cache_lookup_latency_ms": round(lookup_latency_ms, 3),
-            "cost_saved_usd": 0.03
+            "cost_saved_usd": None,
         }
         return JSONResponse(content=response_copy)
 

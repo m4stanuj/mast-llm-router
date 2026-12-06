@@ -81,7 +81,7 @@ Building autonomous multi-agent swarms (CrewAI, LangGraph, AutoGen) drains your 
 ⚡ [TEST] Verifying Provider Failover Order & Rate Limit Handling...
 ✔ Auto-failover successfully bypassed 429 rate-limited provider.
 ⚡ [TEST] Testing /v1/chat/completions endpoint...
-✔ API Returned Cached Response in 0.001 ms with $0.03 cost saved!
+✔ API Returned Cached Response in 0.001 ms
 ```
 
 ---
