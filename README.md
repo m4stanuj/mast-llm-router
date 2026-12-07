@@ -1,29 +1,37 @@
 # ⚡ mast-llm-router
 
-> **Task-Aware Free-Tier & Local LLM Router with Sub-12ms Embedded Caching**  
-> Never pay for redundant agent tool-calls again. Seamless 429 rate-limit failover across Groq, Gemini Flash, DeepSeek, and local Ollama. Zero Redis. Zero Docker.
+> **Zero-Infra OpenAI-Compatible Waterfall Gateway with L1/L2 Embedded Caching**  
+> Eliminate redundant API calls and survive provider `HTTP 429` rate limits automatically. Two-tier embedded cache (In-Memory LRU + SQLite WAL) with 5-provider failover (`Groq -> Gemini -> NVIDIA NIM -> DeepSeek -> OpenRouter`). Zero Redis. Zero Docker.
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-green.svg)](https://fastapi.tiangolo.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![CI](https://github.com/m4stanuj/mast-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/m4stanuj/mast-llm-router/actions)
 
+<div align="center">
+  <img src="assets/router-waterfall-demo.gif" alt="MAST LLM Router L1/L2 Cache & Waterfall Failover Flow" width="95%" />
+</div>
+
 ---
 
 ## 💥 The Problem
-Building autonomous multi-agent swarms (CrewAI, LangGraph, AutoGen) drains your wallet and hits API rate limits in minutes:
-1. **Redundant Agent Loops:** Agents repeatedly call tools or evaluate similar steps, incurring \$0.03+ per turn on paid models.
-2. **Brittle Cloud APIs:** Free tiers on Groq or Cerebras return `HTTP 429 (Too Many Requests)` mid-agent execution, crashing the whole workflow.
-3. **Heavy Alternatives:** Existing gateways (like LiteLLM proxy) require running Redis, Docker containers, and complex microservices.
+Building autonomous multi-agent loops drains budgets and triggers free-tier rate limits quickly:
+1. **Redundant Agent Loops:** Identical tool calls and repeated prompts hit upstream providers unnecessarily.
+2. **Brittle Cloud APIs:** Rate-limit responses (`HTTP 429`) mid-execution break naive single-provider clients.
+3. **Heavy Infrastructure Overhead:** Running Redis + Docker sidecars just for prompt caching adds operational weight for local workflows.
 
 ---
 
 ## 🚀 The Solution: `mast-llm-router`
-`mast-llm-router` is a zero-infra drop-in OpenAI-compatible proxy (`http://localhost:8000/v1`) designed specifically for solo builders and indie hackers.
+`mast-llm-router` is a drop-in OpenAI-compatible FastAPI proxy (`http://127.0.0.1:8000/v1`) built for local developer setups and lightweight agent swarms.
 
 ---
 
 ## 🏗️ Architecture
+
+<div align="center">
+  <img src="assets/router-architecture.svg" alt="MAST LLM Router Architecture" width="95%" />
+</div>
 
 ```
                     ┌──────────────────────┐
@@ -36,11 +44,11 @@ Building autonomous multi-agent swarms (CrewAI, LangGraph, AutoGen) drains your 
                     │   FastAPI Gateway    │
                     ├──────────────────────┤
                     │  ┌────────────────┐  │
-                    │  │  L1: In-Memory │──│── Hit? → Return (<1ms, $0.00)
+                    │  │  L1: In-Memory │──│── Hit? → Return (<1ms)
                     │  │  LRU Cache     │  │
                     │  └───────┬────────┘  │
                     │  ┌───────▼────────┐  │
-                    │  │  L2: SQLite    │──│── Hit? → Return (<5ms, $0.00)
+                    │  │  L2: SQLite    │──│── Hit? → Return & Promote to L1
                     │  │  WAL-Mode DB   │  │
                     │  └───────┬────────┘  │
                     │          │ Miss       │
@@ -49,13 +57,12 @@ Building autonomous multi-agent swarms (CrewAI, LangGraph, AutoGen) drains your 
                     │  │  Failover      │  │
                     │  └───────┬────────┘  │
                     └──────────┼───────────┘
-          ┌────────────┬───────┼───────┬────────────┐
-          ▼            ▼       ▼       ▼            ▼
-    ┌──────────┐ ┌──────────┐ ┌────────┐ ┌──────────┐
-    │  Groq    │ │  Gemini  │ │DeepSeek│ │  Ollama  │
-    │  (P1)    │ │  Flash   │ │  (P3)  │ │ (Local)  │
-    │  Free    │ │  (P2)    │ │  Cheap │ │ Offline  │
-    └──────────┘ └──────────┘ └────────┘ └──────────┘
+      ┌───────────┬────────────┼────────────┬────────────┐
+      ▼           ▼            ▼            ▼            ▼
+  ┌───────┐  ┌─────────┐  ┌──────────┐ ┌──────────┐ ┌───────────┐
+  │ Groq  │  │ Gemini  │  │NVIDIA NIM│ │ DeepSeek │ │OpenRouter │
+  │ (P1)  │  │  (P2)   │  │   (P3)   │ │   (P4)   │ │   (P5)    │
+  └───────┘  └─────────┘  └──────────┘ └──────────┘ └───────────┘
 ```
 
 ---
@@ -64,24 +71,22 @@ Building autonomous multi-agent swarms (CrewAI, LangGraph, AutoGen) drains your 
 
 | Feature | Description |
 |:---|:---|
-| ⚡ **Sub-12ms Cache** | SQLite WAL + in-memory L1. Duplicate prompts return in <1ms at $0.00 cost. |
-| 🔄 **Waterfall Failover** | Groq → Gemini → DeepSeek → Ollama. Auto-bypasses 429s with zero drops. |
-| ⏰ **Cache TTL** | Configurable expiry (default 1 hour) prevents stale responses. |
-| 📊 **Monitoring** | `/health` (uptime, request count) + `/v1/cache/stats` (hit rate, evictions). |
-| 🌱 **Auto .env Loading** | Drop a `.env` file — API keys are loaded automatically on startup. |
-| 🛡️ **OpenAI Compatible** | Drop-in replacement — just change `base_url` to `localhost:8000`. |
+| ⚡ **Two-Tier Cache** | Normalized SHA-256 lookup across In-Memory L1 LRU and persistent SQLite WAL (L2). |
+| 🔄 **5-Provider Waterfall** | `Groq -> Gemini -> NVIDIA NIM -> DeepSeek -> OpenRouter` with 60s 429 cooldown tracking. |
+| ⏰ **TTL Expiration** | Configurable expiry (default 1 hour) evicts stale entries automatically. |
+| 📊 **Monitoring** | `/health` (uptime, request count, provider status), `/v1/models`, and `/v1/cache/stats`. |
+| 🌱 **Auto `.env` Loading** | Reads `GROQ_API_KEY`, `GEMINI_API_KEY`, `NVIDIA_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`. |
+| 🛡️ **OpenAI Compatible** | Drop-in replacement — point `base_url` to `http://127.0.0.1:8000/v1`. |
 
 ---
 
-## 📊 Benchmark Verification
+## 📊 Sample Test Verification Output
 
 ```text
-⚡ [TEST] Benchmarking Embedded Cache Retrieval Latency...
-✔ Cache Hit Latency: 0.008 ms (Guaranteed < 12.000 ms)
-⚡ [TEST] Verifying Provider Failover Order & Rate Limit Handling...
-✔ Auto-failover successfully bypassed 429 rate-limited provider.
-⚡ [TEST] Testing /v1/chat/completions endpoint...
-✔ API Returned Cached Response in 0.001 ms with $0.03 cost saved!
+pytest tests/test_router.py -v
+✔ Embedded L1/L2 cache latency & TTL expiry verified
+✔ Priority-ordered 429 cooldown failover verified (Groq -> Gemini -> NVIDIA NIM -> DeepSeek -> OpenRouter)
+✔ /v1/chat/completions, /health, /v1/models & /v1/cache/stats verified locally
 ```
 
 ---
@@ -100,7 +105,9 @@ Create a `.env` file:
 ```env
 GROQ_API_KEY=gsk_...
 GEMINI_API_KEY=AIza...
+NVIDIA_API_KEY=nvapi-...
 DEEPSEEK_API_KEY=sk-...
+OPENROUTER_API_KEY=sk-or-...
 ```
 
 ### 3. Start the Router
