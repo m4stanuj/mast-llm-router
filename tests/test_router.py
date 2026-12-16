@@ -50,10 +50,26 @@ def test_router_failover_order():
     assert updated_candidates[0] == "gemini", "Should fallback to Gemini when Groq is rate-limited"
     print("✔ Auto-failover successfully bypassed 429 rate-limited provider.")
 
-def test_api_chat_completions_endpoint(tmp_path):
+def test_api_chat_completions_endpoint(tmp_path, monkeypatch):
     print("⚡ [TEST] Testing /v1/chat/completions endpoint...")
     import app.main as main_mod
     main_mod.cache = EmbeddedSemanticCache(db_path=str(tmp_path / "router_test_cache.db"))
+
+    async def fake_execute(payload, _client):
+        return (
+            {
+                "id": "chatcmpl-test-1",
+                "object": "chat.completion",
+                "model": "llama-3.3-70b-versatile",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+                "_router_metadata": {"provider": "groq", "model": "llama-3.3-70b-versatile", "latency_ms": 15.0, "cached": False},
+            },
+            "groq",
+            15.0,
+        )
+
+    monkeypatch.setattr(main_mod.router, "execute_with_fallback", fake_execute)
+
     with TestClient(app) as client:
         # 1. Cold request
         resp1 = client.post("/v1/chat/completions", json={
@@ -123,6 +139,77 @@ def test_health_models_and_cache_stats_endpoints(tmp_path):
         stats = client.get("/v1/cache/stats")
         assert stats.status_code == 200
         assert "hit_rate_percent" in stats.json()
+        assert "evictions" in stats.json()
+
+
+def test_simulation_fallback_is_not_cached(tmp_path, monkeypatch):
+    import app.main as main_mod
+
+    for p in main_mod.router.providers:
+        monkeypatch.delenv(p.api_key_env, raising=False)
+    main_mod.cache = EmbeddedSemanticCache(db_path=str(tmp_path / "nocache_sim.db"))
+
+    with TestClient(app) as client:
+        payload = {"messages": [{"role": "user", "content": "hello offline"}], "model": "auto"}
+        r1 = client.post("/v1/chat/completions", json=payload).json()
+        r2 = client.post("/v1/chat/completions", json=payload).json()
+        assert r1["_router_metadata"]["provider"] == "simulation-fallback"
+        assert r2["_router_metadata"]["cached"] is False
+
+
+def test_l1_lru_eviction_and_multimodal_hash(tmp_path):
+    cache = EmbeddedSemanticCache(db_path=str(tmp_path / "lru.db"), max_l1_items=2)
+    h1 = cache.generate_hash([{"role": "user", "content": None}], "auto", 0.5)
+    h2 = cache.generate_hash(
+        [{"role": "user", "content": [{"type": "text", "text": "describe"}, {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}],
+        "auto",
+        0.5,
+    )
+    h3 = cache.generate_hash([{"role": "user", "content": "third"}], "auto", 0.5)
+
+    cache.set(h1, "auto", {"v": 1}, 10.0)
+    cache.set(h2, "auto", {"v": 2}, 10.0)
+    # Touch h1 so h2 becomes least-recently-used
+    assert cache.get(h1) is not None
+    cache.set(h3, "auto", {"v": 3}, 10.0)
+
+    assert h1 in cache.l1_cache
+    assert h3 in cache.l1_cache
+    assert h2 not in cache.l1_cache
+    assert cache.stats["evictions"] == 1
+
+
+def test_router_strips_provider_prefix(monkeypatch):
+    import httpx
+    import asyncio
+
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    router = LLMRouter()
+    captured = {}
+
+    class FakeResp:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+    class FakeClient(httpx.AsyncClient):
+        async def post(self, url, headers=None, json=None, timeout=None):
+            captured["model"] = json["model"]
+            return FakeResp()
+
+    async def _run():
+        async with FakeClient() as client:
+            return await router.execute_with_fallback(
+                {"model": "groq/llama-3.3-70b-versatile", "messages": [{"role": "user", "content": "hi"}]},
+                client,
+            )
+
+    data, provider_name, _ = asyncio.run(_run())
+    assert provider_name == "groq"
+    assert captured["model"] == "llama-3.3-70b-versatile"
+    assert data["_router_metadata"]["model"] == "llama-3.3-70b-versatile"
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ if __name__ == "__main__":
     print("""
 ⚡ mast-llm-router v0.1.0
 Task-Aware Free-Tier & Local LLM Router with Sub-12ms Embedded Caching
-Waterfall Chain: Groq -> Gemini -> DeepSeek -> Ollama
+Waterfall Chain: Groq -> Gemini -> NVIDIA NIM -> DeepSeek -> OpenRouter
 Endpoints:
   POST /v1/chat/completions   (OpenAI-compatible)
   GET  /v1/models             (Available models)

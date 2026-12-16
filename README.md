@@ -110,13 +110,21 @@ DEEPSEEK_API_KEY=sk-...
 OPENROUTER_API_KEY=sk-or-...
 ```
 
-### 3. Start the Router
+### 3. Run the Offline Quickstart Demo
+
+Try prompt compression, `/v1/chat/completions`, L1/L2 cache hits, and `/v1/cache/stats` without any API keys:
+
+```bash
+python demos/quickstart_demo.py
+```
+
+### 4. Start the Router
 ```bash
 python run.py
 # Server runs on http://127.0.0.1:8000
 ```
 
-### 4. Point Your Code to the Router
+### 5. Point Your Code to the Router
 In any OpenAI-compatible SDK (Python, TypeScript, LangChain, Cursor):
 ```python
 from openai import OpenAI
