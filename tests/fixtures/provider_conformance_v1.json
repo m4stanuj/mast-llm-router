@@ -1,0 +1,257 @@
+{
+  "version": 1,
+  "status": "proposed contract; not a claim of current conformance",
+  "notes": [
+    "All responses are synthetic. No network, provider keys or tool execution needed.",
+    "Each attempt corresponds to a distinct configured mock provider in fixed priority order.",
+    "cache_eligible means response structure is eligible; cache policy may impose additional constraints.",
+    "Demo/simulation mode may differ from live mode, but must be explicit and never cache simulated completions.",
+    "Retry-After applies to the failing provider; measure without sleeping using a fake clock."
+  ],
+  "cases": [
+    {
+      "id": "text_success",
+      "attempts": [
+        {
+          "status": 200,
+          "json": {
+            "choices": [
+              {
+                "message": {
+                  "role": "assistant",
+                  "content": "fixture answer"
+                },
+                "finish_reason": "stop"
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "usable": true,
+        "provider_attempts": 1,
+        "cache_eligible": true
+      }
+    },
+    {
+      "id": "tool_only_success",
+      "attempts": [
+        {
+          "status": 200,
+          "json": {
+            "choices": [
+              {
+                "message": {
+                  "role": "assistant",
+                  "content": null,
+                  "tool_calls": [
+                    {
+                      "id": "call_fixture",
+                      "type": "function",
+                      "function": {
+                        "name": "demo_lookup",
+                        "arguments": "{}"
+                      }
+                    }
+                  ]
+                },
+                "finish_reason": "tool_calls"
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "usable": true,
+        "provider_attempts": 1,
+        "cache_eligible": true
+      }
+    },
+    {
+      "id": "malformed_choices_then_success",
+      "attempts": [
+        {
+          "status": 200,
+          "json": {
+            "choices": []
+          }
+        },
+        {
+          "status": 200,
+          "json": {
+            "choices": [
+              {
+                "message": {
+                  "role": "assistant",
+                  "content": "fallback"
+                },
+                "finish_reason": "stop"
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "usable": true,
+        "provider_attempts": 2,
+        "cache_eligible": true,
+        "cache_attempt": 2
+      }
+    },
+    {
+      "id": "malformed_tool_then_success",
+      "attempts": [
+        {
+          "status": 200,
+          "json": {
+            "choices": [
+              {
+                "message": {
+                  "role": "assistant",
+                  "content": null,
+                  "tool_calls": [
+                    {
+                      "type": "function",
+                      "function": {
+                        "name": "demo_lookup",
+                        "arguments": {}
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "status": 200,
+          "json": {
+            "choices": [
+              {
+                "message": {
+                  "role": "assistant",
+                  "content": "fallback"
+                },
+                "finish_reason": "stop"
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "usable": true,
+        "provider_attempts": 2,
+        "cache_eligible": true,
+        "cache_attempt": 2
+      }
+    },
+    {
+      "id": "rate_limit_then_success",
+      "attempts": [
+        {
+          "status": 429,
+          "headers": {
+            "Retry-After": "120"
+          },
+          "json": {
+            "error": {
+              "message": "synthetic rate limit"
+            }
+          }
+        },
+        {
+          "status": 200,
+          "json": {
+            "choices": [
+              {
+                "message": {
+                  "role": "assistant",
+                  "content": "fallback"
+                },
+                "finish_reason": "stop"
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "usable": true,
+        "provider_attempts": 2,
+        "cache_eligible": true,
+        "cooldown_seconds": 120
+      }
+    },
+    {
+      "id": "timeout_then_success",
+      "attempts": [
+        {
+          "transport_error": "timeout"
+        },
+        {
+          "status": 200,
+          "json": {
+            "choices": [
+              {
+                "message": {
+                  "role": "assistant",
+                  "content": "fallback"
+                },
+                "finish_reason": "stop"
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "usable": true,
+        "provider_attempts": 2,
+        "cache_eligible": true
+      }
+    },
+    {
+      "id": "all_unavailable",
+      "attempts": [
+        {
+          "status": 503,
+          "json": {
+            "error": {
+              "message": "synthetic outage"
+            }
+          }
+        },
+        {
+          "transport_error": "timeout"
+        }
+      ],
+      "expected": {
+        "usable": false,
+        "provider_attempts": 2,
+        "cache_eligible": false,
+        "live_mode_status": 503
+      }
+    },
+    {
+      "id": "all_malformed",
+      "attempts": [
+        {
+          "status": 200,
+          "json": {
+            "choices": []
+          }
+        },
+        {
+          "status": 200,
+          "json": {
+            "unexpected": "fixture"
+          }
+        }
+      ],
+      "expected": {
+        "usable": false,
+        "provider_attempts": 2,
+        "cache_eligible": false,
+        "live_mode_status": 503
+      }
+    }
+  ]
+}
