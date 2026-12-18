@@ -2,6 +2,7 @@ from collections import OrderedDict
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 import time
 from typing import Optional, Tuple, Dict, Any
 
@@ -22,7 +23,7 @@ class EmbeddedSemanticCache:
         self._init_db()
 
     def _init_db(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("""
@@ -73,7 +74,7 @@ class EmbeddedSemanticCache:
                 return self.l1_cache[prompt_hash], elapsed_ms
 
         # Check L2 SQLite WAL (<5ms)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT response_json, created_at FROM prompt_cache WHERE prompt_hash = ?", (prompt_hash,))
             row = cursor.fetchone()
@@ -115,7 +116,7 @@ class EmbeddedSemanticCache:
         self._l1_put(prompt_hash, response_data, now)
 
         # Write L2
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO prompt_cache (prompt_hash, model, response_json, created_at, latency_ms) VALUES (?, ?, ?, ?, ?)",
                 (prompt_hash, model, json.dumps(response_data), now, latency_ms)
@@ -125,7 +126,7 @@ class EmbeddedSemanticCache:
     def cleanup_expired(self) -> int:
         """Remove all expired entries from L2 storage. Returns count of removed entries."""
         cutoff = time.time() - self.ttl_seconds
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) FROM prompt_cache WHERE created_at < ?", (cutoff,))
             count = cursor.fetchone()[0]
