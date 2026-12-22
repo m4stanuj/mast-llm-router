@@ -1,3 +1,6 @@
+import hashlib
+import hmac
+import json
 import os
 import time
 from contextlib import asynccontextmanager
@@ -33,6 +36,23 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan
 )
+
+@app.middleware("http")
+async def protect_api(request: Request, call_next):
+    """Optional shared bearer token for trusted single-tenant deployments."""
+    key = os.environ.get("MAST_ROUTER_API_KEY", "")
+    if key and request.url.path.startswith("/v1/"):
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(
+            token.encode("utf-8"), key.encode("utf-8")
+        ):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Unauthorized"},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    return await call_next(request)
+
 
 @app.get("/health")
 def health_check():
@@ -86,7 +106,6 @@ async def chat_completions(request: Request):
     payload = await request.json()
     raw_messages = payload.get("messages", [])
     model = payload.get("model", "auto")
-    temperature = payload.get("temperature", 0.7)
     should_compress = payload.get("compress", True) and request.headers.get("x-router-compress", "true").lower() != "false"
 
     if should_compress and isinstance(raw_messages, list):
@@ -98,7 +117,9 @@ async def chat_completions(request: Request):
         saved_chars = 0
 
     # 1. Check Sub-12ms Embedded Cache
-    prompt_hash = cache.generate_hash(messages, model, temperature)
+    # Include the complete effective request, not just selected message fields.
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    prompt_hash = hashlib.sha256(("request-v2:" + canonical).encode("utf-8")).hexdigest()
     cached_result = cache.get(prompt_hash)
 
     if cached_result:
