@@ -1,19 +1,29 @@
 import os
 import sys
 import time
+import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
+import httpx
 from fastapi.testclient import TestClient
 
 # Add project root to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from app.cache import EmbeddedSemanticCache
-from app.main import app
 from app.router import LLMRouter
+from app import main
 
+from app.main import app
 
 def test_cache_sub_12ms_latency(tmp_path):
     print("\n⚡ [TEST] Benchmarking Embedded Cache Retrieval Latency...")
@@ -35,6 +45,7 @@ def test_cache_sub_12ms_latency(tmp_path):
     assert data["answer"] == "Paris"
     print(f"✔ Cache Hit Latency: {elapsed_ms:.3f} ms (Guaranteed < 12.000 ms)")
     assert elapsed_ms < 12.0, f"Expected cache hit < 12ms, got {elapsed_ms}ms"
+    cache.close()
 
 def test_router_failover_order():
     print("⚡ [TEST] Verifying Provider Failover Order & Rate Limit Handling...")
@@ -88,7 +99,7 @@ def test_api_chat_completions_endpoint(tmp_path, monkeypatch):
         data2 = resp2.json()
         assert data2["_router_metadata"]["cached"] is True
         lookup_ms = data2["_router_metadata"]["cache_lookup_latency_ms"]
-        print(f"✔ API Returned Cached Response in {lookup_ms} ms with $0.03 cost saved!")
+        print(f"✔ API Returned Cached Response in {lookup_ms} ms")
 
 def test_l2_sqlite_wal_cache_persistence_and_ttl(tmp_path):
     """Verify L2 SQLite persistence promotes back to fresh L1 and expires after TTL."""
@@ -107,6 +118,9 @@ def test_l2_sqlite_wal_cache_persistence_and_ttl(tmp_path):
     expired_reader = EmbeddedSemanticCache(db_path=db_file, ttl_seconds=-1)
     assert expired_reader.get(prompt_hash) is None
     assert expired_reader.stats["evictions"] >= 1
+    expired_reader.close()
+    reader.close()
+    writer.close()
 
 
 def test_waterfall_all_rate_limited_falls_back_to_earliest_expiry():
@@ -212,13 +226,91 @@ def test_router_strips_provider_prefix(monkeypatch):
     assert data["_router_metadata"]["model"] == "llama-3.3-70b-versatile"
 
 
+def test_concurrent_cache_writes():
+    with TemporaryDirectory() as directory:
+        db_path = str(Path(directory) / "cache.db")
+        with closing(EmbeddedSemanticCache(db_path, max_l1_items=4)) as cache:
+            def record(key):
+                cache.set(str(key), "auto", {"value": key}, 1.0)
+                assert cache.get(str(key))[0] == {"value": key}
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(record, range(32)))
+
+        with closing(EmbeddedSemanticCache(db_path)) as reopened:
+            assert [reopened.get(str(key))[0]["value"] for key in range(32)] == list(range(32))
+
+
+def test_api_outage_recovery_and_cache():
+    router = LLMRouter()
+    payload = {"messages": [{"role": "user", "content": "Ping"}], "model": "auto"}
+    clock = SimpleNamespace(now=1000, perf_counter=time.perf_counter)
+    clock.time = lambda: clock.now
+    healthy = set()
+    calls = []
+
+    def respond(request):
+        host = request.url.host
+        calls.append(host)
+        if host not in healthy:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}], "usage": {"total_tokens": 30}})
+
+    groq_host = "api.groq.com"
+    gemini_host = "generativelanguage.googleapis.com"
+    with TemporaryDirectory() as directory:
+        db_path = str(Path(directory) / "cache.db")
+        cache = EmbeddedSemanticCache(db_path)
+        prompt_hash = cache.generate_hash(payload["messages"], "auto")
+        old_simulation = {"_router_metadata": {"provider": "simulation-fallback"}}
+        with sqlite3.connect(db_path) as connection:
+            connection.execute(
+                "INSERT INTO prompt_cache VALUES (?, ?, ?, ?, ?)",
+                (prompt_hash, "auto", json.dumps(old_simulation), time.time(), 1),
+            )
+        connection.close()
+        upstream = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        with (
+            patch.object(main, "cache", cache),
+            patch.object(main, "router", router),
+            patch("app.router.time", clock),
+            patch.dict(os.environ, {"GROQ_API_KEY": "test", "GEMINI_API_KEY": "test"}, clear=True),
+            patch.object(main.httpx, "AsyncClient", return_value=upstream),
+            TestClient(main.app) as client,
+        ):
+            outage = client.post("/v1/chat/completions", json=payload)
+            assert outage.status_code == 200
+            assert outage.json()["_router_metadata"]["provider"] == "simulation-fallback"
+            assert outage.json()["_router_metadata"]["cached"] is False
+            assert calls == [groq_host, gemini_host]
+            assert cache.get(prompt_hash) is None
+
+            healthy.add(gemini_host)
+            clock.now += 61
+            live = client.post("/v1/chat/completions", json=payload).json()
+            assert live["_router_metadata"]["provider"] == "gemini"
+            assert live["_router_metadata"]["cached"] is False
+            assert calls[-2:] == [groq_host, gemini_host]
+
+            for storage in (nullcontext(cache), closing(EmbeddedSemanticCache(db_path))):
+                with storage as active_cache, patch.object(main, "cache", active_cache):
+                    cached = client.post("/v1/chat/completions", json=payload).json()
+                metadata = cached["_router_metadata"]
+                assert metadata["cached"] is True
+                for key in ("provider", "model", "latency_ms"):
+                    assert metadata[key] == live["_router_metadata"][key]
+                assert metadata["cost_saved_usd"] is None
+                assert len(calls) == 4
+
+            healthy.add(groq_host)
+            clock.now += 61
+            fresh = client.post("/v1/chat/completions", json={**payload, "temperature": 0.1}).json()
+            assert fresh["_router_metadata"]["provider"] == "groq"
+            assert calls[-1] == groq_host
+
 if __name__ == "__main__":
-    from tempfile import TemporaryDirectory
-
-    with TemporaryDirectory() as tmpdir:
-        from pathlib import Path
-
-        test_cache_sub_12ms_latency(Path(tmpdir))
-        test_router_failover_order()
-        test_api_chat_completions_endpoint(Path(tmpdir))
-    print("\n🎉 ALL MAST-LLM-ROUTER TESTS PASSED PERFECTLY!\n")
+    with TemporaryDirectory() as directory:
+        test_cache_sub_12ms_latency(Path(directory))
+    test_router_failover_order()
+    test_concurrent_cache_writes()
+    test_api_outage_recovery_and_cache()
