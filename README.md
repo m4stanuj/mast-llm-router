@@ -163,3 +163,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and guidelines.
 ## 👤 Author & License
 Developed by **Anuj ([@m4stanuj](https://github.com/m4stanuj))**  
 Licensed under the **MIT License**.
+
+### Deployment security
+
+For trusted single-tenant deployments, set `MAST_ROUTER_API_KEY` to a strong random secret and pass `Authorization: Bearer <token>` to `/v1/` endpoints (or use it as the OpenAI-compatible client's API key). Without this setting, the API retains local-development behavior and must stay on loopback. Keep `/health` private or restrict it at the reverse proxy because it exposes operational metadata. Do not expose the router directly to the internet; use TLS, network restrictions and rate limits. The response cache is shared and does not provide tenant isolation. Do not use it across mutually untrusted users.

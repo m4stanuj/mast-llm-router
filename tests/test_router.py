@@ -261,7 +261,7 @@ def test_api_outage_recovery_and_cache():
     with TemporaryDirectory() as directory:
         db_path = str(Path(directory) / "cache.db")
         cache = EmbeddedSemanticCache(db_path)
-        prompt_hash = cache.generate_hash(payload["messages"], "auto")
+        prompt_hash = main.request_cache_key(payload)
         old_simulation = {"_router_metadata": {"provider": "simulation-fallback"}}
         with sqlite3.connect(db_path) as connection:
             connection.execute(
@@ -307,6 +307,36 @@ def test_api_outage_recovery_and_cache():
             fresh = client.post("/v1/chat/completions", json={**payload, "temperature": 0.1}).json()
             assert fresh["_router_metadata"]["provider"] == "groq"
             assert calls[-1] == groq_host
+
+def test_optional_api_authentication(monkeypatch):
+    monkeypatch.setenv("MAST_ROUTER_API_KEY", "test-local-router-key")
+    with TestClient(app) as client:
+        assert client.get("/v1/models").status_code == 401
+        assert client.get("/v1/models", headers={"Authorization": "Bearer wrong"}).status_code == 401
+        assert client.get("/v1/models", headers={"Authorization": "Bearer test-local-router-key"}).status_code == 200
+        assert client.get("/health").status_code == 200
+
+
+def test_cache_distinguishes_request_options(tmp_path, monkeypatch):
+    import app.main as main_mod
+
+    monkeypatch.delenv("MAST_ROUTER_API_KEY", raising=False)
+    monkeypatch.setattr(main_mod, "cache", EmbeddedSemanticCache(db_path=str(tmp_path / "options.db")))
+    calls = []
+
+    async def fake_execute(payload, _client):
+        calls.append(payload)
+        return {"choices": [], "_router_metadata": {"cached": False}}, "groq", 1.0
+
+    monkeypatch.setattr(main_mod.router, "execute_with_fallback", fake_execute)
+    with TestClient(app) as client:
+        payload = {"messages": [{"role": "user", "content": "hello"}], "model": "auto", "compress": False}
+        assert client.post("/v1/chat/completions", json={**payload, "max_tokens": 10}).status_code == 200
+        assert client.post("/v1/chat/completions", json={**payload, "max_tokens": 20}).status_code == 200
+        response = client.post("/v1/chat/completions", json={**payload, "max_tokens": 20})
+        assert response.json()["_router_metadata"]["cached"] is True
+        assert len(calls) == 2
+
 
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:
