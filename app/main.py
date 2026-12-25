@@ -24,8 +24,12 @@ async def lifespan(app: FastAPI):
     global http_client, _start_time
     http_client = httpx.AsyncClient()
     _start_time = time.time()
-    yield
-    await http_client.aclose()
+    cache.open()
+    try:
+        yield
+    finally:
+        cache.close()
+        await http_client.aclose()
 
 app = FastAPI(
     title="mast-llm-router",
@@ -106,9 +110,10 @@ async def chat_completions(request: Request):
         # Inject cache hit metadata
         response_copy = data.copy()
         response_copy["_router_metadata"] = {
+            **data.get("_router_metadata", {}),
             "cached": True,
             "cache_lookup_latency_ms": round(lookup_latency_ms, 3),
-            "cost_saved_usd": 0.03,
+            "cost_saved_usd": None,
             "compressed_saved_chars": saved_chars,
         }
         return JSONResponse(content=response_copy, headers={"X-Router-Saved-Chars": str(saved_chars)})

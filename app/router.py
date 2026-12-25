@@ -37,7 +37,7 @@ def usable_response(data):
                 for call in calls
             )
         )
-        if calls is not None and not valid_calls:
+        if calls is not None and calls != [] and not valid_calls:
             return False
         if not (
             (isinstance(text, str) and bool(text.strip()))

@@ -81,3 +81,16 @@ def test_invalid_completion_never_enters_sqlite_or_memory(tmp_path):
         assert send()["_router_metadata"]["cached"]
         cache.l1_cache.clear()
         assert send()["_router_metadata"]["cached"]
+
+
+def test_empty_tool_list_still_requires_text_or_refusal():
+    from app.router import usable_response as accepts
+
+    for validate in (usable_response, accepts):
+        for message, expected in [
+            ({"content": "ok", "tool_calls": []}, True),
+            ({"refusal": "declined", "tool_calls": []}, True),
+            ({"content": " ", "tool_calls": []}, False),
+            ({"content": "ok", "tool_calls": {}}, False),
+        ]:
+            assert validate({"choices": [{"message": message}]}) is expected
