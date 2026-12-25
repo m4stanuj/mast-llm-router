@@ -1,10 +1,65 @@
 from __future__ import annotations
 
+import math
 import os
+from email.utils import parsedate_to_datetime
 import time
 from typing import Any
 
 import httpx
+
+
+def usable_response(data):
+    """Structural check; does not authorize or execute tool calls."""
+    if not isinstance(data, dict):
+        return False
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return False
+    for choice in choices:
+        if not isinstance(choice, dict):
+            return False
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            return False
+        text = message.get("content")
+        refusal = message.get("refusal")
+        calls = message.get("tool_calls")
+        valid_calls = (
+            isinstance(calls, list)
+            and bool(calls)
+            and all(
+                isinstance(call, dict)
+                and isinstance(call.get("function"), dict)
+                and isinstance(call["function"].get("name"), str)
+                and bool(call["function"]["name"].strip())
+                and isinstance(call["function"].get("arguments"), str)
+                for call in calls
+            )
+        )
+        if calls is not None and calls != [] and not valid_calls:
+            return False
+        if not (
+            (isinstance(text, str) and bool(text.strip()))
+            or (isinstance(refusal, str) and bool(refusal.strip()))
+            or valid_calls
+        ):
+            return False
+    return True
+
+
+def retry_delay(value: str) -> int:
+    """Honor delta seconds or an HTTP date, bounded to one hour."""
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        return min(3600, int(value)) if len(value) <= 10 else 3600
+    try:
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is not None:
+            return min(3600, max(0, math.ceil(when.timestamp() - time.time())))
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
+    return 60
 
 
 class ProviderConfig:
@@ -89,10 +144,6 @@ class LLMRouter:
         self, payload: dict[str, Any], client: httpx.AsyncClient
     ) -> tuple[dict[str, Any], str, float]:
         candidates = self.get_candidate_providers()
-        if not candidates:
-            self.providers.sort(key=lambda p: p.rate_limited_until)
-            candidates = [self.providers[0]]
-
         last_error: str | None = None
 
         for provider in candidates:
@@ -121,13 +172,16 @@ class LLMRouter:
                 )
 
                 if response.status_code in [429, 503]:
-                    provider.mark_rate_limited(cooldown_seconds=60)
+                    provider.mark_rate_limited(retry_delay(response.headers.get("Retry-After", "")))
                     last_error = f"{provider.name} rate limited (HTTP {response.status_code})"
                     continue
 
                 if response.status_code == 200:
                     latency = (time.perf_counter() - start_t) * 1000
                     data = response.json()
+                    if not usable_response(data):
+                        last_error = f"{provider.name} returned an invalid completion"
+                        continue
                     data["_router_metadata"] = {
                         "provider": provider.name,
                         "model": req_payload["model"],
@@ -135,10 +189,10 @@ class LLMRouter:
                         "cached": False,
                     }
                     return data, provider.name, latency
-                last_error = f"{provider.name} error: {response.text[:120]}"
+                last_error = f"{provider.name} error: HTTP {response.status_code}"
             except (httpx.HTTPError, ValueError, RuntimeError) as exc:
                 provider.mark_rate_limited(cooldown_seconds=30)
-                last_error = f"{provider.name} exception: {exc}"
+                last_error = f"{provider.name} exception: {type(exc).__name__}"
                 continue
 
         mock_response = {
@@ -151,7 +205,7 @@ class LLMRouter:
                     "index": 0,
                     "message": {
                         "role": "assistant",
-                        "content": "No live provider keys active in env (set GROQ_API_KEY, GEMINI_API_KEY, or NVIDIA_API_KEY).",
+                        "content": "No provider returned a usable completion. Check credentials and provider availability.",
                     },
                     "finish_reason": "stop",
                 }

@@ -27,8 +27,12 @@ async def lifespan(app: FastAPI):
     global http_client, _start_time
     http_client = httpx.AsyncClient()
     _start_time = time.time()
-    yield
-    await http_client.aclose()
+    cache.open()
+    try:
+        yield
+    finally:
+        cache.close()
+        await http_client.aclose()
 
 app = FastAPI(
     title="mast-llm-router",
@@ -52,6 +56,11 @@ async def protect_api(request: Request, call_next):
                 headers={"WWW-Authenticate": "Bearer"},
             )
     return await call_next(request)
+
+
+def request_cache_key(payload):
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(("request-v2:" + canonical).encode("utf-8")).hexdigest()
 
 
 @app.get("/health")
@@ -117,9 +126,7 @@ async def chat_completions(request: Request):
         saved_chars = 0
 
     # 1. Check Sub-12ms Embedded Cache
-    # Include the complete effective request, not just selected message fields.
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    prompt_hash = hashlib.sha256(("request-v2:" + canonical).encode("utf-8")).hexdigest()
+    prompt_hash = request_cache_key(payload)
     cached_result = cache.get(prompt_hash)
 
     if cached_result:
@@ -127,9 +134,10 @@ async def chat_completions(request: Request):
         # Inject cache hit metadata
         response_copy = data.copy()
         response_copy["_router_metadata"] = {
+            **data.get("_router_metadata", {}),
             "cached": True,
             "cache_lookup_latency_ms": round(lookup_latency_ms, 3),
-            "cost_saved_usd": 0.03,
+            "cost_saved_usd": None,
             "compressed_saved_chars": saved_chars,
         }
         return JSONResponse(content=response_copy, headers={"X-Router-Saved-Chars": str(saved_chars)})
