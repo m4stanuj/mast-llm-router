@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" fill="none">
+  <rect width="960" height="360" rx="18" fill="#0B1020"/>
+  <rect x="16" y="16" width="928" height="328" rx="14" fill="#102029" stroke="#3A6C68" stroke-width="1.5"/>
+  <text x="44" y="54" fill="#F5F0E7" font-family="ui-monospace, Consolas, monospace" font-size="18" font-weight="700">MAST LLM ROUTER // ZERO-INFRA WATERFALL ARCHITECTURE</text>
+  <text x="44" y="78" fill="#8FB3AB" font-family="ui-monospace, Consolas, monospace" font-size="12">OpenAI-compatible FastAPI gateway · L1 In-Memory LRU · L2 SQLite WAL · 5-Provider Cloud Failover</text>
+
+  <!-- Request Flow Row -->
+  <rect x="44" y="114" width="166" height="72" rx="10" fill="#132B34" stroke="#6EB6A4" stroke-width="1.5"/>
+  <text x="127" y="144" text-anchor="middle" fill="#F5F0E7" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700">OpenAI SDK Client</text>
+  <text x="127" y="165" text-anchor="middle" fill="#8FB3AB" font-family="ui-monospace, Consolas, monospace" font-size="11">POST /v1/chat/completions</text>
+
+  <line x1="214" y1="150" x2="254" y2="150" stroke="#6EB6A4" stroke-width="2"/>
+  <polygon points="258,150 250,145 250,155" fill="#6EB6A4"/>
+
+  <rect x="262" y="114" width="174" height="72" rx="10" fill="#132B34" stroke="#E6C89A" stroke-width="1.5"/>
+  <text x="349" y="144" text-anchor="middle" fill="#E6C89A" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700">L1 In-Memory LRU</text>
+  <text x="349" y="165" text-anchor="middle" fill="#F5F0E7" font-family="ui-monospace, Consolas, monospace" font-size="11">Exact SHA-256 (&lt;1 ms)</text>
+
+  <line x1="440" y1="150" x2="480" y2="150" stroke="#E6C89A" stroke-width="2"/>
+  <polygon points="484,150 476,145 476,155" fill="#E6C89A"/>
+
+  <rect x="488" y="114" width="182" height="72" rx="10" fill="#132B34" stroke="#6EB6A4" stroke-width="1.5"/>
+  <text x="579" y="144" text-anchor="middle" fill="#6EB6A4" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700">L2 SQLite WAL</text>
+  <text x="579" y="165" text-anchor="middle" fill="#F5F0E7" font-family="ui-monospace, Consolas, monospace" font-size="11">Persistent Cache + TTL</text>
+
+  <line x1="674" y1="150" x2="714" y2="150" stroke="#D88A72" stroke-width="2"/>
+  <polygon points="718,150 710,145 710,155" fill="#D88A72"/>
+
+  <rect x="722" y="114" width="194" height="72" rx="10" fill="#1E2034" stroke="#D88A72" stroke-width="1.5"/>
+  <text x="819" y="144" text-anchor="middle" fill="#D88A72" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700">Waterfall Failover</text>
+  <text x="819" y="165" text-anchor="middle" fill="#F5F0E7" font-family="ui-monospace, Consolas, monospace" font-size="11">HTTP 429 Cooldown Skip</text>
+
+  <!-- Provider Priority Row -->
+  <text x="44" y="232" fill="#8FB3AB" font-family="ui-monospace, Consolas, monospace" font-size="12" font-weight="700">PRIORITY CHAIN ON CACHE MISS</text>
+
+  <rect x="44" y="248" width="160" height="58" rx="8" fill="#0E1D28" stroke="#6EB6A4" stroke-width="1"/>
+  <text x="124" y="273" text-anchor="middle" fill="#F5F0E7" font-family="ui-monospace, Consolas, monospace" font-size="12" font-weight="700">1. Groq</text>
+  <text x="124" y="292" text-anchor="middle" fill="#8FB3AB" font-family="ui-monospace, Consolas, monospace" font-size="10">llama-3.3-70b-versatile</text>
+
+  <rect x="220" y="248" width="160" height="58" rx="8" fill="#0E1D28" stroke="#6EB6A4" stroke-width="1"/>
+  <text x="300" y="273" text-anchor="middle" fill="#F5F0E7" font-family="ui-monospace, Consolas, monospace" font-size="12" font-weight="700">2. Gemini</text>
+  <text x="300" y="292" text-anchor="middle" fill="#8FB3AB" font-family="ui-monospace, Consolas, monospace" font-size="10">gemini-2.5-flash</text>
+
+  <rect x="396" y="248" width="164" height="58" rx="8" fill="#0E1D28" stroke="#6EB6A4" stroke-width="1"/>
+  <text x="478" y="273" text-anchor="middle" fill="#F5F0E7" font-family="ui-monospace, Consolas, monospace" font-size="12" font-weight="700">3. NVIDIA NIM</text>
+  <text x="478" y="292" text-anchor="middle" fill="#8FB3AB" font-family="ui-monospace, Consolas, monospace" font-size="10">llama-3.3-70b-instruct</text>
+
+  <rect x="576" y="248" width="160" height="58" rx="8" fill="#0E1D28" stroke="#6EB6A4" stroke-width="1"/>
+  <text x="656" y="273" text-anchor="middle" fill="#F5F0E7" font-family="ui-monospace, Consolas, monospace" font-size="12" font-weight="700">4. DeepSeek</text>
+  <text x="656" y="292" text-anchor="middle" fill="#8FB3AB" font-family="ui-monospace, Consolas, monospace" font-size="10">deepseek-chat</text>
+
+  <rect x="752" y="248" width="164" height="58" rx="8" fill="#0E1D28" stroke="#6EB6A4" stroke-width="1"/>
+  <text x="834" y="273" text-anchor="middle" fill="#F5F0E7" font-family="ui-monospace, Consolas, monospace" font-size="12" font-weight="700">5. OpenRouter</text>
+  <text x="834" y="292" text-anchor="middle" fill="#8FB3AB" font-family="ui-monospace, Consolas, monospace" font-size="10">google/gemini-2.5-flash</text>
+</svg>

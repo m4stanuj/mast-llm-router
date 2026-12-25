@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .cache import EmbeddedSemanticCache
+from .compressor import compress_messages
 from .router import LLMRouter
 
 # Module-level state
@@ -15,22 +16,20 @@ router = LLMRouter()
 http_client: httpx.AsyncClient = None
 _start_time: float = 0.0
 _request_count: int = 0
+_saved_chars_total: int = 0
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Modern lifespan handler (replaces deprecated on_event)."""
     global http_client, _start_time
-    active_cache = cache
-    active_cache.open()
     http_client = httpx.AsyncClient()
     _start_time = time.time()
+    cache.open()
     try:
         yield
     finally:
-        try:
-            await http_client.aclose()
-        finally:
-            active_cache.close()
+        cache.close()
+        await http_client.aclose()
 
 app = FastAPI(
     title="mast-llm-router",
@@ -48,6 +47,7 @@ def health_check():
         "version": "0.1.0",
         "uptime_seconds": uptime_seconds,
         "total_requests": _request_count,
+        "saved_chars_total": _saved_chars_total,
         "cache_stats": cache.stats,
         "providers": [
             {"name": p.name, "available": p.is_available, "priority": p.priority}
@@ -63,6 +63,7 @@ def cache_stats():
     return {
         "hits": cache.stats["hits"],
         "misses": cache.stats["misses"],
+        "evictions": cache.stats["evictions"],
         "total_lookups": total,
         "hit_rate_percent": hit_rate,
         "l1_cache_size": len(cache.l1_cache),
@@ -83,13 +84,22 @@ def list_models():
 
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
-    global _request_count
+    global _request_count, _saved_chars_total
     _request_count += 1
 
     payload = await request.json()
-    messages = payload.get("messages", [])
+    raw_messages = payload.get("messages", [])
     model = payload.get("model", "auto")
     temperature = payload.get("temperature", 0.7)
+    should_compress = payload.get("compress", True) and request.headers.get("x-router-compress", "true").lower() != "false"
+
+    if should_compress and isinstance(raw_messages, list):
+        messages, saved_chars = compress_messages(raw_messages)
+        _saved_chars_total += saved_chars
+        payload = {**payload, "messages": messages}
+    else:
+        messages = raw_messages
+        saved_chars = 0
 
     # 1. Check Sub-12ms Embedded Cache
     prompt_hash = cache.generate_hash(messages, model, temperature)
@@ -104,13 +114,15 @@ async def chat_completions(request: Request):
             "cached": True,
             "cache_lookup_latency_ms": round(lookup_latency_ms, 3),
             "cost_saved_usd": None,
+            "compressed_saved_chars": saved_chars,
         }
-        return JSONResponse(content=response_copy)
+        return JSONResponse(content=response_copy, headers={"X-Router-Saved-Chars": str(saved_chars)})
 
     # 2. Cache Miss: Execute Router with Waterfall Failover
-    data, _provider, latency_ms = await router.execute_with_fallback(payload, http_client)
+    data, provider_name, latency_ms = await router.execute_with_fallback(payload, http_client)
 
-    # 3. Store into Cache for future requests
-    cache.set(prompt_hash, model, data, latency_ms)
+    # 3. Store into Cache for future requests (never cache simulation fallbacks)
+    if provider_name != "simulation-fallback":
+        cache.set(prompt_hash, model, data, latency_ms)
 
-    return JSONResponse(content=data)
+    return JSONResponse(content=data, headers={"X-Router-Saved-Chars": str(saved_chars)})

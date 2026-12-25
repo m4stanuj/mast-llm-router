@@ -105,8 +105,11 @@ class LLMRouter:
             }
 
             req_payload = payload.copy()
-            if req_payload.get("model") in ["default", "auto", None]:
+            requested_model = req_payload.get("model")
+            if requested_model in ["default", "auto", None]:
                 req_payload["model"] = provider.default_model
+            elif isinstance(requested_model, str) and requested_model.startswith(f"{provider.name}/"):
+                req_payload["model"] = requested_model[len(provider.name) + 1 :]
 
             start_t = time.perf_counter()
             try:

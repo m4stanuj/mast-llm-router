@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import hashlib
 import json
 import sqlite3
@@ -16,7 +17,7 @@ class EmbeddedSemanticCache:
         self.db_path = db_path
         self.max_l1_items = max_l1_items
         self.ttl_seconds = ttl_seconds
-        self.l1_cache: Dict[str, Dict[str, Any]] = {}
+        self.l1_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._l1_timestamps: Dict[str, float] = {}
         self.stats = {"hits": 0, "misses": 0, "evictions": 0}
         self._lock = Lock()
@@ -56,8 +57,14 @@ class EmbeddedSemanticCache:
         # Normalize messages to avoid whitespace/casing drift
         normalized = []
         for m in messages:
-            role = m.get("role", "").strip().lower()
-            content = m.get("content", "").strip()
+            role = (m.get("role") or "").strip().lower()
+            raw_content = m.get("content")
+            if raw_content is None:
+                content = ""
+            elif isinstance(raw_content, str):
+                content = raw_content.strip()
+            else:
+                content = json.dumps(raw_content, sort_keys=True, ensure_ascii=False)
             normalized.append(f"{role}:{content}")
         payload = f"{model}|{temperature:.2f}|{'|'.join(normalized)}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -75,6 +82,7 @@ class EmbeddedSemanticCache:
         with self._lock:
             if prompt_hash in self.l1_cache:
                 if not self._is_expired(self._l1_timestamps[prompt_hash]):
+                    self.l1_cache.move_to_end(prompt_hash)
                     self.stats["hits"] += 1
                     return self.l1_cache[prompt_hash], (time.perf_counter() - start) * 1000
                 del self.l1_cache[prompt_hash]
@@ -89,7 +97,7 @@ class EmbeddedSemanticCache:
                 response_json, created_at = row
                 data = None if self._is_expired(created_at) else json.loads(response_json)
                 if data is not None and self._is_cacheable(data):
-                    self._store_l1(prompt_hash, data, created_at)
+                    self._l1_put(prompt_hash, data, created_at)
                     self.stats["hits"] += 1
                     return data, (time.perf_counter() - start) * 1000
                 with self._connection as conn:
@@ -102,13 +110,17 @@ class EmbeddedSemanticCache:
             self.stats["misses"] += 1
             return None
 
-    def _store_l1(self, prompt_hash, data, created_at):
-        if prompt_hash not in self.l1_cache and len(self.l1_cache) >= self.max_l1_items:
-            evict_key = next(iter(self.l1_cache))
-            del self.l1_cache[evict_key]
-            del self._l1_timestamps[evict_key]
+    def _l1_put(self, prompt_hash: str, data: Dict[str, Any], timestamp: float) -> None:
+        if self.max_l1_items <= 0:
+            return
+        if prompt_hash in self.l1_cache:
+            self.l1_cache.move_to_end(prompt_hash)
+        elif len(self.l1_cache) >= self.max_l1_items:
+            evict_key, _ = self.l1_cache.popitem(last=False)
+            self._l1_timestamps.pop(evict_key, None)
+            self.stats["evictions"] += 1
         self.l1_cache[prompt_hash] = data
-        self._l1_timestamps[prompt_hash] = created_at
+        self._l1_timestamps[prompt_hash] = timestamp
 
     def set(self, prompt_hash: str, model: str, response_data: Dict[str, Any], latency_ms: float):
         if not self._is_cacheable(response_data):
@@ -121,7 +133,7 @@ class EmbeddedSemanticCache:
                     (prompt_hash, model, response_json, created_at, latency_ms) VALUES (?, ?, ?, ?, ?)""",
                     (prompt_hash, model, json.dumps(response_data), now, latency_ms),
                 )
-            self._store_l1(prompt_hash, response_data, now)
+            self._l1_put(prompt_hash, response_data, now)
 
     def cleanup_expired(self) -> int:
         """Remove all expired entries from L2 storage. Returns count of removed entries."""
